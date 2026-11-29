@@ -39,10 +39,10 @@ export interface ViewportRenderOptions {
   /** 前后对比：中线在视口宽度的比例（0–1），左边画原图；null 不对比 */
   compareSplit?: number | null
   /**
-   * 抠图选区的高亮：overlay 是已经着好色、与原图同比例的画布，按这张图的缩放与裁剪盖在图片上；
-   * 为空时不画。
+   * 抠图选区的高亮：layers 是已经着好色、与原图同比例的画布（尺寸可以不同），按顺序、按各自的不透明度
+   * 依这张图的缩放与裁剪盖在图片上；为空时不画。
    */
-  highlight?: { imageId: string; overlay: HTMLCanvasElement } | null
+  highlight?: { imageId: string; layers: Array<{ canvas: HTMLCanvasElement; opacity: number }> } | null
 }
 
 /** 透明背景在预览里的棋盘格，格子按屏幕像素算，缩放时大小不变；导出对比预览也用它。 */
@@ -263,19 +263,23 @@ export function renderStitchView(
   const highlightItem = highlight ? layout.items.find((item) => item.id === highlight.imageId) : null
   if (highlight && highlightImage && highlightItem) {
     const { crop } = transformOf(highlightImage)
-    const kx = highlight.overlay.width / highlightImage.width
-    const ky = highlight.overlay.height / highlightImage.height
-    context.drawImage(
-      highlight.overlay,
-      crop.x * kx,
-      crop.y * ky,
-      crop.width * kx,
-      crop.height * ky,
-      highlightItem.x,
-      highlightItem.y,
-      highlightItem.width,
-      highlightItem.height,
-    )
+    for (const layer of highlight.layers) {
+      const kx = layer.canvas.width / highlightImage.width
+      const ky = layer.canvas.height / highlightImage.height
+      context.globalAlpha = layer.opacity
+      context.drawImage(
+        layer.canvas,
+        crop.x * kx,
+        crop.y * ky,
+        crop.width * kx,
+        crop.height * ky,
+        highlightItem.x,
+        highlightItem.y,
+        highlightItem.width,
+        highlightItem.height,
+      )
+    }
+    context.globalAlpha = 1
   }
   context.restore()
 

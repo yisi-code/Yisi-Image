@@ -930,8 +930,6 @@ function onExported(summary: ExportSummary): void {
       tone: 'success',
       title: '图片已导出',
       message: `${formatDimensions(summary.width, summary.height)} px · ${format.longLabel} · ${formatFileSize(summary.totalAfter)}${noteText} · ${LOCATION_TEXT[summary.location]}${restoreText}`,
-      // 导出结果需要用户看清格式、尺寸和恢复入口，不自动消失。
-      duration: 0,
     })
     return
   }
@@ -946,7 +944,6 @@ function onExported(summary: ExportSummary): void {
       tone: 'success',
       title: summary.canceled ? `${title}（已停止）` : title,
       message: `${format.longLabel} · ${sizeText}${noteText} · ${LOCATION_TEXT[summary.location]}`,
-      duration: 0,
     })
   } else if (summary.canceled) {
     push({ tone: 'info', title: '已停止导出', message: '还没有保存任何图片。' })
@@ -1266,6 +1263,7 @@ function onExported(summary: ExportSummary): void {
       :toasts="toasts"
       :right-offset="toastRightOffset"
       @dismiss="dismiss"
+      @dismiss-all="dismissAll"
     />
 
     <ExportDialog

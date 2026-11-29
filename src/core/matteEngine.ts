@@ -1,6 +1,10 @@
 import { callAi } from './aiWorkerClient'
+import { pixelSizeOf } from './image'
 import { combineMatte, isOpaqueMatte, samInputSize } from './matte'
 import type { CutoutMode, MatteSpec, SegmentPoint } from './matte'
+import { edgeBand } from './matting'
+import type { MattingReference } from './matting'
+import { WorkerClient } from './workerClient'
 
 /**
  * 去除背景与点选抠图的入口：取画面像素、交给与修瑕清晰化共用的 AI Worker，再把结果做成遮罩画布。
@@ -313,4 +317,175 @@ export function segmentImageKey(imageId: string, source: CanvasImageSource): str
     sourceTokens.set(source, token)
   }
   return `${imageId}:${token}`
+}
+
+const mattingWorker = new WorkerClient(
+  () => new Worker(new URL('./matting.worker.ts', import.meta.url), { type: 'module' }),
+  '细化发丝失败',
+)
+
+/** 画布里 alpha 不为 0 的外接矩形（画布像素）；整张透明时返回 null。 */
+function opaqueBounds(canvas: HTMLCanvasElement): { x0: number; y0: number; x1: number; y1: number } | null {
+  const data = context2d(canvas).getImageData(0, 0, canvas.width, canvas.height).data
+  let x0 = canvas.width
+  let y0 = canvas.height
+  let x1 = -1
+  let y1 = -1
+  for (let y = 0; y < canvas.height; y += 1) {
+    for (let x = 0; x < canvas.width; x += 1) {
+      if (data[(y * canvas.width + x) * 4 + 3] > 0) {
+        x0 = Math.min(x0, x)
+        x1 = Math.max(x1, x)
+        y0 = Math.min(y0, y)
+        y1 = Math.max(y1, y)
+      }
+    }
+  }
+  return x1 < 0 ? null : { x0, y0, x1: x1 + 1, y1: y1 + 1 }
+}
+
+/** 细化结果：原图尺寸的选区（alpha 表示），以及毛边去色后的颜色层（见 ImageMatte.edgeColors） */
+export interface RefinedSelection {
+  mask: HTMLCanvasElement
+  colors: HTMLCanvasElement | null
+}
+
+/**
+ * 按颜色细化发丝：base 是选区（任意尺寸，alpha 表示），hair 是用户标出的发丝 / 毛边待定区（同一坐标）。
+ * 在原图分辨率下只算待定区附近那一块（四周留出取色用的边距），其余照 base 放大。
+ */
+export async function refineSelectionEdges(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  base: HTMLCanvasElement,
+  hair: HTMLCanvasElement,
+  reference: MattingReference = {},
+): Promise<RefinedSelection> {
+  const out = createCanvas(width, height)
+  const context = context2d(out)
+  context.imageSmoothingQuality = 'high'
+  context.drawImage(base, 0, 0, width, height)
+  const bounds = opaqueBounds(hair)
+  if (!bounds) {
+    return { mask: out, colors: null }
+  }
+  const kx = width / hair.width
+  const ky = height / hair.height
+  // 取色边距：发丝旁边要能找到确定的毛和确定的背景
+  const margin = Math.max(96, Math.round(Math.max(width, height) * 0.15))
+  const x0 = Math.max(0, Math.floor(bounds.x0 * kx) - margin)
+  const y0 = Math.max(0, Math.floor(bounds.y0 * ky) - margin)
+  const x1 = Math.min(width, Math.ceil(bounds.x1 * kx) + margin)
+  const y1 = Math.min(height, Math.ceil(bounds.y1 * ky) + margin)
+  const cropWidth = x1 - x0
+  const cropHeight = y1 - y0
+  const crop = createCanvas(cropWidth, cropHeight)
+  const cropContext = context2d(crop)
+  // 底图可能是清晰化后放大过的画布：按它的实际像素取同一块
+  const pixels = pixelSizeOf(source, { width, height })
+  const sx = pixels.width / width
+  const sy = pixels.height / height
+  cropContext.drawImage(source, x0 * sx, y0 * sy, cropWidth * sx, cropHeight * sy, 0, 0, cropWidth, cropHeight)
+  const rgba = cropContext.getImageData(0, 0, cropWidth, cropHeight).data
+  cropContext.clearRect(0, 0, cropWidth, cropHeight)
+  cropContext.imageSmoothingQuality = 'high'
+  // 标记边缘稍微羽化，细化结果与原选区平滑过渡
+  cropContext.filter = `blur(${Math.max(1, kx)}px)`
+  cropContext.drawImage(hair, x0 / kx, y0 / ky, cropWidth / kx, cropHeight / ky, 0, 0, cropWidth, cropHeight)
+  cropContext.filter = 'none'
+  const hairData = cropContext.getImageData(0, 0, cropWidth, cropHeight).data
+  const baseData = context.getImageData(x0, y0, cropWidth, cropHeight).data
+  crop.width = 0
+  const alpha = new Uint8ClampedArray(cropWidth * cropHeight)
+  const unknown = new Uint8ClampedArray(cropWidth * cropHeight)
+  for (let index = 0; index < alpha.length; index += 1) {
+    alpha[index] = baseData[index * 4 + 3]
+    unknown[index] = hairData[index * 4 + 3]
+  }
+  const message = await mattingWorker.call(
+    {
+      width: cropWidth,
+      height: cropHeight,
+      rgba,
+      alpha,
+      unknown,
+      // 复制成普通数组：页面传来的可能是响应式代理，Worker 收不了
+      reference: {
+        foreground: reference.foreground ? [...reference.foreground] : null,
+        background: reference.background ? [...reference.background] : null,
+      },
+    },
+    [rgba.buffer, alpha.buffer, unknown.buffer],
+  )
+  if (!(message.alpha instanceof Uint8ClampedArray) || !(message.colors instanceof Uint8ClampedArray)) {
+    throw new Error('细化发丝没有返回结果')
+  }
+  const refined = new ImageData(cropWidth, cropHeight)
+  for (let index = 0; index < message.alpha.length; index += 1) {
+    refined.data[index * 4] = 255
+    refined.data[index * 4 + 1] = 255
+    refined.data[index * 4 + 2] = 255
+    refined.data[index * 4 + 3] = message.alpha[index]
+  }
+  context.putImageData(refined, x0, y0)
+  const colors = createCanvas(width, height)
+  context2d(colors).putImageData(new ImageData(message.colors, cropWidth, cropHeight), x0, y0)
+  return { mask: out, colors }
+}
+
+/**
+ * 选区边缘一圈（同一坐标的 alpha 画布）：把选区按 radius 模糊，取过渡带。
+ * 模糊前四边按边缘像素向外延伸，贴着图片边框的选区不会在边框上生出一圈。
+ */
+export function selectionEdgeBand(selection: HTMLCanvasElement, radius: number): HTMLCanvasElement {
+  const width = selection.width
+  const height = selection.height
+  const sigma = Math.max(1, radius / 2)
+  const pad = Math.ceil(sigma * 3)
+  const padded = createCanvas(width + pad * 2, height + pad * 2)
+  const padContext = context2d(padded)
+  padContext.drawImage(selection, pad, pad)
+  padContext.drawImage(selection, 0, 0, width, 1, pad, 0, width, pad)
+  padContext.drawImage(selection, 0, height - 1, width, 1, pad, pad + height, width, pad)
+  padContext.drawImage(padded, pad, 0, 1, height + pad * 2, 0, 0, pad, height + pad * 2)
+  padContext.drawImage(padded, pad + width - 1, 0, 1, height + pad * 2, pad + width, 0, pad, height + pad * 2)
+  const blurred = createCanvas(width, height)
+  const blurContext = context2d(blurred)
+  blurContext.filter = `blur(${sigma}px)`
+  blurContext.drawImage(padded, -pad, -pad)
+  blurContext.filter = 'none'
+  padded.width = 0
+  const data = blurContext.getImageData(0, 0, width, height).data
+  const alpha = new Uint8ClampedArray(width * height)
+  for (let index = 0; index < alpha.length; index += 1) {
+    alpha[index] = data[index * 4 + 3]
+  }
+  blurred.width = 0
+  return alphaToCanvas(edgeBand(alpha), width, height)
+}
+
+/** 在原图坐标 (x, y) 附近 5 × 5 像素取平均色（吸管取参考色）。 */
+export function sampleColor(
+  source: CanvasImageSource,
+  width: number,
+  height: number,
+  at: { x: number; y: number },
+): [number, number, number] {
+  const size = 5
+  const canvas = createCanvas(size, size)
+  const { width: sourceWidth, height: sourceHeight } = pixelSizeOf(source, { width, height })
+  const kx = sourceWidth / width
+  const ky = sourceHeight / height
+  const x = Math.min(Math.max(0, at.x - size / 2), width - size)
+  const y = Math.min(Math.max(0, at.y - size / 2), height - size)
+  context2d(canvas).drawImage(source, x * kx, y * ky, size * kx, size * ky, 0, 0, size, size)
+  const data = context2d(canvas).getImageData(0, 0, size, size).data
+  const total = [0, 0, 0]
+  for (let index = 0; index < size * size; index += 1) {
+    total[0] += data[index * 4]
+    total[1] += data[index * 4 + 1]
+    total[2] += data[index * 4 + 2]
+  }
+  return [Math.round(total[0] / 25), Math.round(total[1] / 25), Math.round(total[2] / 25)]
 }

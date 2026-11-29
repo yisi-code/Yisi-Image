@@ -12,6 +12,7 @@ withDefaults(
 
 const emit = defineEmits<{
   dismiss: [id: string]
+  'dismiss-all': []
 }>()
 
 const toneIcons = {
@@ -28,6 +29,12 @@ const toneIcons = {
       aria-label="操作提示"
       :style="{ '--toast-right': `${rightOffset}px` }"
     >
+      <!-- 提示常驻到手动关闭，攒了几条时给一个一次关掉的入口 -->
+      <div v-if="toasts.length > 1" class="toast-actions">
+        <button class="toast-clear" type="button" @click="emit('dismiss-all')">
+          全部关闭（{{ toasts.length }}）
+        </button>
+      </div>
       <TransitionGroup name="toast" tag="div" class="toast-list">
         <div
           v-for="toast in toasts"
@@ -68,6 +75,31 @@ const toneIcons = {
   bottom: 108px;
   width: min(360px, calc(100vw - 32px));
   pointer-events: none;
+}
+
+.toast-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 6px;
+}
+
+.toast-clear {
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.98);
+  box-shadow: var(--shadow-float);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  pointer-events: auto;
+  transition:
+    background-color 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+
+.toast-clear:hover {
+  background: var(--surface-inset);
+  color: var(--text);
 }
 
 .toast-list {

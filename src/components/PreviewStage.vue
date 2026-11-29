@@ -20,6 +20,7 @@ import {
   Minus,
   MousePointer2,
   Paintbrush,
+  Pipette,
   Plus,
   Redo2,
   RotateCcw,
@@ -48,9 +49,19 @@ import {
 } from '../core/sharpenEngine'
 import type { AiModelChoice, AiModelInfo, SharpenAiState } from '../core/sharpenEngine'
 import { useCutout } from '../composables/useCutout'
-import type { CutoutSelectionState } from '../composables/useCutout'
+import type { CutoutSelection, CutoutSelectionState } from '../composables/useCutout'
 import { useFileDrop } from '../composables/useFileDrop'
-import { applySelection, cloneCanvas, opaqueMask, paintAlphaStroke, removeBackground } from '../core/matteEngine'
+import {
+  applySelection,
+  cloneCanvas,
+  opaqueMask,
+  paintAlphaStroke,
+  refineSelectionEdges,
+  removeBackground,
+  sampleColor,
+  selectionEdgeBand,
+} from '../core/matteEngine'
+import type { MattingReference } from '../core/matting'
 import type { MatteModelChoice, SegmentModelChoice } from '../core/matteEngine'
 import { CUTOUT_LEVELS } from '../core/matte'
 import type { CutoutMode } from '../core/matte'
@@ -116,6 +127,7 @@ import type {
   HealFill,
   ImageEnhance,
   ImageMatte,
+  MatteEdgeColors,
   StrokeAnnotation,
   TextAnnotation,
 } from '../core/types'
@@ -744,7 +756,7 @@ const textEditorLayout = computed(() => {
 
 const toolCursorStyle = computed<Record<string, string> | null>(() => {
   const point = cursorPoint.value
-  if (point && isCutoutBrush.value) {
+  if (point && isCutoutBrush.value && !pickingReference.value) {
     // 抠图笔刷的直径就是屏幕像素
     return {
       left: `${point.x}px`,
@@ -966,9 +978,12 @@ function setMatte(
   mask: HTMLCanvasElement | null,
   source: ImageMatte['source'],
   selection?: CutoutSelectionState,
+  edgeColors?: MatteEdgeColors | null,
 ): void {
   const before = image.matte ?? null
-  const after: ImageMatte | null = mask ? markRaw({ source, mask: markRaw(mask) }) : null
+  const after: ImageMatte | null = mask
+    ? markRaw({ source, mask: markRaw(mask), ...(edgeColors ? { edgeColors } : {}) })
+    : null
   if (!before && !after) {
     return
   }
@@ -2096,6 +2111,14 @@ function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0) {
     return
   }
+  // 涂抹、标注会 preventDefault，浏览器不再把焦点移到视口：点过工具栏按钮后 Ctrl+Z 等快捷键会落在按钮上不生效，这里手动移回。
+  if (event.target === canvasRef.value) {
+    viewportRef.value?.focus({ preventScroll: true })
+  }
+  if (annotationTool.value === 'cutout' && pickingReference.value) {
+    pickReferenceAt(event)
+    return
+  }
   if (annotationTool.value === 'cutout' && cutoutMethod.value !== 'point') {
     beginCutoutStroke(event)
     return
@@ -2233,6 +2256,7 @@ function onViewportKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     cancelText()
     cancelCrop()
+    pickingReference.value = null
     return
   }
   if (event.key === 'Enter' && cropDraft.value) {
@@ -2242,7 +2266,7 @@ function onViewportKeydown(event: KeyboardEvent): void {
   }
   if (annotationTool.value === 'cutout' && event.key === 'Enter' && cutout.hasSelection.value) {
     event.preventDefault()
-    applyCutout('keep')
+    void applyCutout('keep')
     return
   }
   if (annotationTool.value === 'cutout' && event.key === 'Backspace') {
@@ -2455,13 +2479,15 @@ const cutoutTarget = computed<StitchImage | null>(() =>
   sharpenTarget.value?.kind === 'image' ? sharpenTarget.value : null,
 )
 /**
- * 抠图的三种方式：点选（点一下让模型选物体）、涂抹（直接涂出 / 擦出选区）、修边（在抠好的结果上直接
- * 恢复原图或擦成透明，不经过选区）。前两种圈出选区后再「只留选区」或「删除选区」。
+ * 抠图的四种方式：点选（点一下让模型选物体）、涂抹（直接涂出 / 擦出选区）、发丝（粗略涂过胡须、毛边，
+ * 按颜色只选中发丝本身）、修边（在抠好的结果上直接恢复原图或擦成透明，不经过选区）。
+ * 前三种圈出选区后再「只留选区」或「删除选区」。
  */
-type CutoutMethod = 'point' | 'brush' | 'refine'
+type CutoutMethod = 'point' | 'brush' | 'hair' | 'refine'
 const CUTOUT_METHODS: Array<{ value: CutoutMethod; label: string; tip: string }> = [
   { value: 'point', label: '点选', tip: '点一下物体，按点的范围（细部 / 部位 / 整体）选中' },
   { value: 'brush', label: '涂抹', tip: '直接涂出要选的区域，或擦掉多选进来的部分' },
+  { value: 'hair', label: '发丝', tip: '先选出主体，再粗略涂过胡须、绒毛：按颜色只选中发丝，背景留空' },
   { value: 'refine', label: '修边', tip: '在抠好的结果上直接涂：恢复原图，或擦成透明' },
 ]
 const cutoutMethod = ref<CutoutMethod>('point')
@@ -2471,14 +2497,105 @@ const cutoutSubtract = ref(false)
 const cutoutBrushWidth = ref(40)
 const CUTOUT_BRUSH_MIN = 4
 const CUTOUT_BRUSH_MAX = 200
-const cutoutSignLabels = computed(() =>
-  cutoutMethod.value === 'refine' ? { add: '恢复', subtract: '擦除' } : { add: '加选', subtract: '减选' },
-)
+/** 加 / 减两个按钮各方式下的叫法与说明 */
+const cutoutSigns = computed(() => {
+  if (cutoutMethod.value === 'refine') {
+    return {
+      add: '恢复',
+      subtract: '擦除',
+      addTip: '涂到的地方恢复成原图（按住 Alt 临时改为擦除）',
+      subtractTip: '涂到的地方擦成透明（按住 Alt 临时改为恢复）',
+    }
+  }
+  if (cutoutMethod.value === 'hair') {
+    return {
+      add: '标记',
+      subtract: '擦掉标记',
+      addTip: '涂过胡须、绒毛，这一片按颜色重算：像发丝的留下，像背景的去掉（按住 Alt 临时改为擦掉标记）',
+      subtractTip: '擦掉发丝标记，那里回到原来的选区（按住 Alt 临时改为标记）',
+    }
+  }
+  return {
+    add: '加选',
+    subtract: '减选',
+    addTip: '点到 / 涂到的地方加进选区（按住 Alt 临时改为减选）',
+    subtractTip: '点到 / 涂到的地方从选区里扣掉（按住 Alt 临时改为加选）',
+  }
+})
+/**
+ * 细化发丝 / 边缘时的参考色：默认自动（按附近确定的主体与背景估计），也可以用吸管在画面上取。
+ * 只对当前这张图有效，换图后回到自动。
+ */
+const mattingReference = ref<MattingReference>({ foreground: null, background: null })
+type ReferenceKind = 'foreground' | 'background'
+const REFERENCE_KINDS: Array<{ value: ReferenceKind; label: string }> = [
+  { value: 'background', label: '背景色' },
+  { value: 'foreground', label: '主体色' },
+]
+/** 正在用吸管取哪种参考色；取色时点画面只取色、不涂 */
+const pickingReference = ref<ReferenceKind | null>(null)
+const showsReference = computed(() => cutoutMethod.value === 'hair' || cutoutMethod.value === 'refine')
 const cutout = useCutout({
   target: cutoutTarget,
   active: computed(() => annotationTool.value === 'cutout'),
   choice: computed(() => props.segmentModel),
+  reference: mattingReference,
   onError: (message) => emit('matte-failed', `抠图：${message}`),
+})
+
+function referenceTip(kind: ReferenceKind, label: string): string {
+  const color = mattingReference.value[kind]
+  const how =
+    kind === 'background'
+      ? '发丝、毛边里和它接近的颜色会去掉'
+      : '发丝、毛边里和它接近的颜色会留下'
+  return color
+    ? `${label}：已手动取 rgb(${color.join(', ')})，${how}。点一下重新吸取，点 × 回到自动`
+    : `${label}：自动（按附近的颜色估计）。点一下再点画面吸取，${how}`
+}
+
+function swatchStyle(kind: ReferenceKind): Record<string, string> {
+  const color = mattingReference.value[kind]
+  return color ? { background: `rgb(${color.join(', ')})` } : {}
+}
+
+/** 点参考色按钮：开始吸取（再点一次取消）。 */
+function toggleReferencePick(kind: ReferenceKind): void {
+  pickingReference.value = pickingReference.value === kind ? null : kind
+  viewportRef.value?.focus({ preventScroll: true })
+}
+
+function resetReference(kind: ReferenceKind): void {
+  mattingReference.value = { ...mattingReference.value, [kind]: null }
+}
+
+/** 吸管：在点到的图片位置取 5 × 5 像素的平均色作参考色。 */
+function pickReferenceAt(event: PointerEvent): void {
+  const kind = pickingReference.value
+  const hit = imageAtEvent(event)
+  const source = hit && hit.image.kind === 'image' ? getBaseSource(hit.image) : null
+  if (!kind || !hit || !source) {
+    return
+  }
+  event.preventDefault()
+  mattingReference.value = {
+    ...mattingReference.value,
+    [kind]: sampleColor(source, hit.image.width, hit.image.height, hit.point),
+  }
+  pickingReference.value = null
+}
+
+watch(
+  () => cutoutTarget.value?.id ?? null,
+  () => {
+    mattingReference.value = { foreground: null, background: null }
+    pickingReference.value = null
+  },
+)
+watch(showsReference, (shown) => {
+  if (!shown) {
+    pickingReference.value = null
+  }
 })
 /** 正在涂的一笔（涂抹选区或修边） */
 let cutoutStroke: {
@@ -2488,7 +2605,7 @@ let cutoutStroke: {
   last: AnnotationPoint
   radius: number
   subtract: boolean
-  method: 'brush' | 'refine'
+  method: 'brush' | 'hair' | 'refine'
   /** 修边：这一笔之前的遮罩（撤销用） */
   before: ImageMatte | null
   /** 修边：这一笔正在画的遮罩 */
@@ -2505,12 +2622,19 @@ const cutoutHint = computed(() => {
   if (!cutoutTarget.value) {
     return sharpenTarget.value?.kind === 'blank' ? '空白页不能抠图' : '先选中一张图片'
   }
-  const sign = cutoutSubtract.value ? cutoutSignLabels.value.subtract : cutoutSignLabels.value.add
-  if (cutoutMethod.value === 'refine') {
+  const sign = cutoutSubtract.value ? cutoutSigns.value.subtract : cutoutSigns.value.add
+  const picking = REFERENCE_KINDS.find((kind) => kind.value === pickingReference.value)
+  if (picking) {
+    return `点画面吸取${picking.label}（Esc 取消）`
+  }
+  if (cutoutMethod.value === 'refine' || cutoutMethod.value === 'brush') {
     return `涂抹${sign}（Alt 反过来）`
   }
-  if (cutoutMethod.value === 'brush') {
-    return `涂抹${sign}（Alt 反过来）`
+  if (cutoutMethod.value === 'hair') {
+    if (cutout.phase.value === 'refining') {
+      return '正在细化发丝…'
+    }
+    return cutout.hasSelection.value ? `粗略涂过胡须、绒毛来${sign}（Alt 反过来）` : '先用点选或涂抹选出主体，再涂发丝'
   }
   if (!props.segmentModel.ready) {
     return '抠图模型还不能用，可以先用涂抹'
@@ -2578,7 +2702,7 @@ function beginCutoutStroke(event: PointerEvent): void {
   if (!hit || hit.image.kind !== 'image' || isHealing.value) {
     return
   }
-  const method = cutoutMethod.value === 'refine' ? 'refine' : 'brush'
+  const method = cutoutMethod.value === 'refine' || cutoutMethod.value === 'hair' ? cutoutMethod.value : 'brush'
   const subtract = cutoutSubtract.value !== event.altKey
   const image = hit.image
   // 修边时还没抠过的图「恢复」不会有变化，不开始这一笔。
@@ -2594,13 +2718,17 @@ function beginCutoutStroke(event: PointerEvent): void {
   const radius = cutoutRadiusFor(image)
   let before: ImageMatte | null = null
   let working: HTMLCanvasElement | null = null
-  if (method === 'brush') {
-    cutout.beginStroke(image)
+  if (method !== 'refine') {
+    cutout.beginStroke(image, method === 'hair' ? 'hair' : 'select')
     cutout.strokeTo(hit.point, hit.point, radius, subtract)
   } else {
     before = image.matte ?? null
     working = markRaw(before ? cloneCanvas(before.mask) : opaqueMask(image.width, image.height))
-    const refined: ImageMatte = { source: 'cutout', mask: working }
+    const refined: ImageMatte = {
+      source: 'cutout',
+      mask: working,
+      ...(before?.edgeColors ? { edgeColors: before.edgeColors } : {}),
+    }
     replaceMatte(image, markRaw(refined))
     paintAlphaStroke(working, hit.point, hit.point, radius, subtract)
     releaseMatteComposite(working)
@@ -2618,7 +2746,7 @@ function moveCutoutStroke(event: PointerEvent): void {
   if (!point) {
     return
   }
-  if (stroke.method === 'brush') {
+  if (stroke.method !== 'refine') {
     cutout.strokeTo(stroke.last, point, stroke.radius, stroke.subtract)
   } else if (stroke.working) {
     paintAlphaStroke(stroke.working, stroke.last, point, stroke.radius, stroke.subtract)
@@ -2637,23 +2765,91 @@ function endCutoutStroke(event: PointerEvent): void {
   if (event.currentTarget instanceof HTMLElement && event.currentTarget.hasPointerCapture(event.pointerId)) {
     event.currentTarget.releasePointerCapture(event.pointerId)
   }
-  if (stroke.method === 'refine' && stroke.working) {
+  if (stroke.method !== 'refine') {
+    cutout.endStroke()
+  } else if (stroke.working) {
     // 修边一笔就是一步撤销记录。
     pushMatteHistory(stroke.image, stroke.before, stroke.image.matte ?? null)
   }
 }
 
-/** 用当前选区：只留选区（其余变透明），或删除选区。选区跟着记进撤销记录，撤销后可以改了再应用。 */
-function applyCutout(mode: CutoutMode): void {
+/** 「细化整圈边缘」：选区边缘按笔刷粗细的一圈都标成发丝。 */
+function refineCutoutEdge(): void {
   const image = cutout.pointImageId.value ? findImage(cutout.pointImageId.value) : null
-  const selection = cutout.selectionCanvas()
-  if (!image || !selection) {
+  if (image && cutout.hasSelection.value) {
+    cutout.addEdgeBand(cutoutRadiusFor(image))
+  }
+}
+
+/** 正在应用选区（标了发丝时要等细化算完）或细化边缘，期间不重复点 */
+const applyingCutout = ref(false)
+
+/**
+ * 修边里的「细化边缘」：已经抠好的结果（去除背景、只留选区之后）整圈边缘按笔刷粗细的一圈
+ * 按颜色重算透明度，毛边、虚边处夹带的背景去掉。可撤销。
+ */
+async function refineMatteEdge(): Promise<void> {
+  const image = cutoutTarget.value
+  const matte = image?.matte
+  const source = image ? getBaseSource(image) : null
+  if (!image || !matte || !source || applyingCutout.value) {
+    return
+  }
+  applyingCutout.value = true
+  try {
+    const band = selectionEdgeBand(matte.mask, cutoutRadiusFor(image))
+    const { mask, colors } = await refineSelectionEdges(
+      source,
+      image.width,
+      image.height,
+      matte.mask,
+      band,
+      mattingReference.value,
+    )
+    band.width = 0
+    // 等待期间又改了这张图的结果（撤销、涂了一笔）：这次作废
+    if (image.matte !== matte) {
+      mask.width = 0
+      return
+    }
+    setMatte(image, mask, 'cutout', undefined, colors ? markRaw({ base: source, canvas: markRaw(colors) }) : undefined)
+    emit('matte-notice', '已细化边缘；不满意可 Ctrl+Z 撤销，或换笔刷粗细再试')
+  } catch (error) {
+    console.error('细化边缘失败', error)
+    emit('matte-failed', `细化边缘：${error instanceof Error && error.message ? error.message : '计算失败'}`)
+  } finally {
+    applyingCutout.value = false
+  }
+}
+
+/** 用当前选区：只留选区（其余变透明），或删除选区。选区跟着记进撤销记录，撤销后可以改了再应用。 */
+async function applyCutout(mode: CutoutMode): Promise<void> {
+  const imageId = cutout.pointImageId.value
+  if (!imageId || applyingCutout.value) {
+    return
+  }
+  const version = cutout.selectionVersion.value
+  applyingCutout.value = true
+  let selection: CutoutSelection | null = null
+  try {
+    selection = await cutout.selectionCanvas()
+  } finally {
+    applyingCutout.value = false
+  }
+  const image = findImage(imageId)
+  // 等细化时选区又变了（换图、撤销、又涂了一笔）：这次不应用，免得用的不是眼前的选区
+  if (!image || !selection || cutout.pointImageId.value !== imageId || cutout.selectionVersion.value !== version) {
+    if (selection) {
+      selection.mask.width = 0
+    }
     return
   }
   const before = cutout.snapshotWithHistory()
-  const mask = applySelection(image.matte?.mask ?? null, selection, mode, image.width, image.height)
-  selection.width = 0
-  setMatte(image, mask, 'cutout', before)
+  const mask = applySelection(image.matte?.mask ?? null, selection.mask, mode, image.width, image.height)
+  selection.mask.width = 0
+  // 毛边去色只对「只留选区」有意义（留下的是选区这一侧）；删除选区时沿用原来的
+  const edgeColors = mode === 'keep' && selection.edgeColors ? selection.edgeColors : image.matte?.edgeColors
+  setMatte(image, mask, 'cutout', before, edgeColors)
   cutout.reset()
   cutoutSubtract.value = false
   emit(
@@ -3059,9 +3255,9 @@ defineExpose({ focusImage })
             </button>
           </span>
           <span class="annotation-separator" aria-hidden="true" />
-          <span class="annotation-group" role="group" :aria-label="`${cutoutSignLabels.add}或${cutoutSignLabels.subtract}`">
+          <span class="annotation-group" role="group" :aria-label="`${cutoutSigns.add}或${cutoutSigns.subtract}`">
             <button
-              v-tooltip="cutoutMethod === 'refine' ? '涂到的地方恢复成原图（按住 Alt 临时改为擦除）' : '点到 / 涂到的地方加进选区（按住 Alt 临时改为减选）'"
+              v-tooltip="cutoutSigns.addTip"
               class="annotation-text-button"
               :class="{ 'is-active': !cutoutSubtract }"
               type="button"
@@ -3069,10 +3265,10 @@ defineExpose({ focusImage })
               @click="cutoutSubtract = false"
             >
               <Plus :size="12" :stroke-width="2.2" />
-              {{ cutoutSignLabels.add }}
+              {{ cutoutSigns.add }}
             </button>
             <button
-              v-tooltip="cutoutMethod === 'refine' ? '涂到的地方擦成透明（按住 Alt 临时改为恢复）' : '点到 / 涂到的地方从选区里扣掉（按住 Alt 临时改为加选）'"
+              v-tooltip="cutoutSigns.subtractTip"
               class="annotation-text-button"
               :class="{ 'is-active': cutoutSubtract }"
               type="button"
@@ -3080,9 +3276,43 @@ defineExpose({ focusImage })
               @click="cutoutSubtract = true"
             >
               <Minus :size="12" :stroke-width="2.2" />
-              {{ cutoutSignLabels.subtract }}
+              {{ cutoutSigns.subtract }}
             </button>
           </span>
+          <template v-if="showsReference">
+            <span class="annotation-separator" aria-hidden="true" />
+            <span class="annotation-group" role="group" aria-label="参考色">
+              <template v-for="kind in REFERENCE_KINDS" :key="kind.value">
+                <button
+                  v-tooltip="referenceTip(kind.value, kind.label)"
+                  class="annotation-text-button"
+                  :class="{ 'is-active': pickingReference === kind.value }"
+                  type="button"
+                  :aria-pressed="pickingReference === kind.value"
+                  @click="toggleReferencePick(kind.value)"
+                >
+                  <Pipette :size="12" :stroke-width="2" />
+                  {{ kind.label }}
+                  <span
+                    class="reference-swatch"
+                    :class="{ 'is-auto': !mattingReference[kind.value] }"
+                    :style="swatchStyle(kind.value)"
+                    aria-hidden="true"
+                  >{{ mattingReference[kind.value] ? '' : '自动' }}</span>
+                </button>
+                <button
+                  v-if="mattingReference[kind.value]"
+                  v-tooltip="`${kind.label}回到自动`"
+                  class="annotation-tool reference-reset"
+                  type="button"
+                  :aria-label="`${kind.label}回到自动`"
+                  @click="resetReference(kind.value)"
+                >
+                  <X :size="12" :stroke-width="2" />
+                </button>
+              </template>
+            </span>
+          </template>
         </template>
         <template v-else-if="annotationTool !== 'adjust'">
           <label v-tooltip="'标注颜色'" class="annotation-color">
@@ -3176,10 +3406,20 @@ defineExpose({ focusImage })
           <span class="annotation-group">
             <template v-if="cutoutMethod !== 'refine'">
               <button
+                v-if="cutoutMethod === 'hair'"
+                v-tooltip="'把选区边缘按笔刷粗细的一圈都标成发丝，整圈毛边按颜色细化（可撤销）'"
+                class="annotation-text-button"
+                type="button"
+                :disabled="!cutout.hasSelection.value"
+                @click="refineCutoutEdge"
+              >
+                细化整圈边缘
+              </button>
+              <button
                 v-tooltip="'只留下选区，其余变透明（Enter）'"
                 class="annotation-text-button is-primary"
                 type="button"
-                :disabled="!cutout.hasSelection.value"
+                :disabled="!cutout.hasSelection.value || applyingCutout"
                 @click="applyCutout('keep')"
               >
                 只留选区
@@ -3188,13 +3428,13 @@ defineExpose({ focusImage })
                 v-tooltip="'把选区变透明'"
                 class="annotation-text-button"
                 type="button"
-                :disabled="!cutout.hasSelection.value"
+                :disabled="!cutout.hasSelection.value || applyingCutout"
                 @click="applyCutout('remove')"
               >
                 删除选区
               </button>
               <button
-                v-tooltip="'清掉所有点和涂抹，重新选（可撤销）'"
+                v-tooltip="'清掉所有点、涂抹和发丝标记，重新选（可撤销）'"
                 class="annotation-text-button"
                 type="button"
                 :disabled="!cutout.hasMarks.value"
@@ -3203,6 +3443,16 @@ defineExpose({ focusImage })
                 清空选区
               </button>
             </template>
+            <button
+              v-else
+              v-tooltip="'已抠好的结果整圈边缘（按笔刷粗细）按颜色细化，去掉毛边、虚边里夹带的背景（可撤销）'"
+              class="annotation-text-button"
+              type="button"
+              :disabled="!cutoutTarget?.matte || applyingCutout"
+              @click="refineMatteEdge"
+            >
+              细化边缘
+            </button>
             <button
               v-tooltip="'去掉抠图与去除背景的结果，回到原图（可撤销）'"
               class="annotation-text-button"
@@ -3465,7 +3715,8 @@ defineExpose({ focusImage })
             'is-panning': isPanning,
             'is-zoomed': zoom > 1,
             'is-annotating': annotationTool !== 'select',
-            'is-painting': isPaintingTool || isCutoutBrush,
+            'is-painting': (isPaintingTool || isCutoutBrush) && !pickingReference,
+            'is-picking': !!pickingReference,
             'is-drawing': isDrawing,
           }"
           role="region"
@@ -4773,6 +5024,29 @@ defineExpose({ focusImage })
 /* 画笔、橡皮擦、修瑕的实际作用范围：圈的直径就是落笔的真实直径。 */
 .stage-viewport.is-painting .preview-canvas {
   cursor: none;
+}
+
+.stage-viewport.is-picking .preview-canvas {
+  cursor: crosshair;
+}
+
+/* 参考色按钮里的色块：自动时是虚线框写「自动」，取过色时填那个颜色。 */
+.reference-swatch {
+  display: inline-flex;
+  min-width: 14px;
+  height: 14px;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 4px;
+}
+
+.reference-swatch.is-auto {
+  padding: 0 3px;
+  border-style: dashed;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
 }
 
 .tool-cursor {

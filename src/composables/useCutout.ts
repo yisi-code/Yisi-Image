@@ -11,14 +11,24 @@ import {
   decodeSegment,
   encodeForSegment,
   paintAlphaStroke,
+  refineSelectionEdges,
   segmentImageKey,
+  selectionEdgeBand,
   tintSelection,
 } from '../core/matteEngine'
 import type { SegmentInput, SegmentModelChoice } from '../core/matteEngine'
-import type { StitchImage } from '../core/types'
+import type { MattingReference } from '../core/matting'
+import type { MatteEdgeColors, StitchImage } from '../core/types'
 
 /** 选区操作（点、改范围、涂抹、清空）最多能撤销几步 */
 const MAX_SELECTION_HISTORY = 50
+/** 发丝标记改完多久后开始细化（毫秒）：连着改时只算最后一次 */
+const REFINE_DELAY = 150
+/** 还没细化完的发丝标记在高亮里显示得淡一些 */
+const PENDING_HAIR_OPACITY = 0.45
+
+/** 涂抹改哪一层：选区（加选 / 减选），或发丝标记（标出要按颜色细化的胡须、毛边） */
+export type CutoutStrokeLayer = 'select' | 'hair'
 
 /** 选区所在的坐标：长边 1024（与抠图模型的编码尺寸相同），scale 是它与原图像素的比 */
 interface SelectionSpace {
@@ -28,7 +38,7 @@ interface SelectionSpace {
 }
 
 /**
- * 某一刻的选区：各个点（带各自的范围）和两层涂抹。撤销 / 重做与「应用选区」的撤销都靠它恢复。
+ * 某一刻的选区：各个点（带各自的范围）、两层涂抹和发丝标记。撤销 / 重做与「应用选区」的撤销都靠它恢复。
  * 涂抹层画布只在新的一笔开始时复制一份再画（写时复制），存进快照的画布不会再被改。
  */
 export interface CutoutSelectionState {
@@ -39,8 +49,16 @@ export interface CutoutSelectionState {
   paintAdd: HTMLCanvasElement | null
   paintRemove: HTMLCanvasElement | null
   hasPaint: boolean
+  /** 发丝标记（选区坐标，alpha 表示）：标到的地方按颜色重算透明度 */
+  paintHair: HTMLCanvasElement | null
   /** 应用选区时一并存下的选区撤销记录：撤销「应用」后还能接着往前撤点和涂抹 */
   history?: CutoutSelectionState[]
+}
+
+/** 交给调用方应用的选区：alpha 画布，以及标了发丝时毛边去色后的颜色层 */
+export interface CutoutSelection {
+  mask: HTMLCanvasElement
+  edgeColors: MatteEdgeColors | null
 }
 
 const EMPTY_STATE: CutoutSelectionState = {
@@ -51,12 +69,14 @@ const EMPTY_STATE: CutoutSelectionState = {
   paintAdd: null,
   paintRemove: null,
   hasPaint: false,
+  paintHair: null,
 }
 
 /**
  * 抠图的选区状态。选「抠图」工具后先在后台分析当前图片（编码，每张图一次）；
  * 之后每个点单独解码，按这个点自己的范围（细部 / 部位 / 整体）取一档：加选点并进选区、减选点扣掉，
- * 后点的覆盖先点的；最后再叠上涂抹加选、扣掉涂抹减选。每一步都能撤销、重做。
+ * 后点的覆盖先点的；最后再叠上涂抹加选、扣掉涂抹减选。标了发丝的地方再在原图分辨率下按颜色细化
+ * （后台算，结果按选区版本缓存）。每一步都能撤销、重做。
  * 点记在原图坐标里，清晰化换了画面也不用重点。
  */
 export function useCutout(options: {
@@ -65,6 +85,8 @@ export function useCutout(options: {
   /** 「抠图」工具是否选中；没选中时不分析、不保留选区 */
   active: Ref<boolean>
   choice: Ref<SegmentModelChoice>
+  /** 细化发丝时手动指定的主体色 / 背景色；没指定的按附近颜色自动估计 */
+  reference: Ref<MattingReference>
   onError: (message: string) => void
 }) {
   const points = ref<CutoutPoint[]>([])
@@ -79,6 +101,19 @@ export function useCutout(options: {
   const paintAdd = shallowRef<HTMLCanvasElement | null>(null)
   const paintRemove = shallowRef<HTMLCanvasElement | null>(null)
   const hasPaint = ref(false)
+  const paintHair = shallowRef<HTMLCanvasElement | null>(null)
+  /** 这一笔改哪一层；没在涂时为 null（涂的过程中不细化，松手后再算） */
+  let strokeLayer: CutoutStrokeLayer | null = null
+  /** 细化结果（原图尺寸的选区、毛边去色后的颜色）与它对应的选区版本 */
+  const refined = shallowRef<{
+    version: number
+    canvas: HTMLCanvasElement
+    tint: HTMLCanvasElement
+    edgeColors: MatteEdgeColors | null
+  } | null>(null)
+  let refining: { version: number; promise: Promise<CutoutSelection | null> } | null = null
+  const refiningCount = ref(0)
+  let refineTimer: ReturnType<typeof setTimeout> | null = null
   /** 涂抹原地改画布、解码结果到了，用它通知高亮重画 */
   const version = ref(0)
   /** 还在等解码结果的点数 */
@@ -94,10 +129,17 @@ export function useCutout(options: {
   const levelCanvases = new WeakMap<Uint8ClampedArray, HTMLCanvasElement>()
   const highlightTarget = markRaw(document.createElement('canvas'))
   const selectionTarget = markRaw(document.createElement('canvas'))
+  const hairTintTarget = markRaw(document.createElement('canvas'))
 
-  const phase = computed<'idle' | 'encoding' | 'decoding'>(() =>
-    encodingProgress.value !== null ? 'encoding' : pending.value > 0 ? 'decoding' : 'idle',
-  )
+  const phase = computed<'idle' | 'encoding' | 'decoding' | 'refining'>(() => {
+    if (encodingProgress.value !== null) {
+      return 'encoding'
+    }
+    if (pending.value > 0) {
+      return 'decoding'
+    }
+    return refiningCount.value > 0 ? 'refining' : 'idle'
+  })
   const progress = computed(() => encodingProgress.value ?? 0)
   const selectedPoint = computed(() => points.value.find((point) => point.id === selectedPointId.value) ?? null)
   /** 范围按钮亮哪个：选中的点的范围，没选中点时是新点的默认范围 */
@@ -106,9 +148,10 @@ export function useCutout(options: {
     void version.value
     return hasPaint.value || points.value.some((point) => point.positive && (decoded.get(point.id)?.length ?? 0) > 0)
   })
-  /** 有没有可以清空的东西（点或涂抹，减选也算） */
+  /** 有没有可以清空的东西（点、涂抹、发丝标记，减选也算） */
   const hasMarks = computed(
-    () => points.value.length > 0 || paintAdd.value !== null || paintRemove.value !== null,
+    () =>
+      points.value.length > 0 || paintAdd.value !== null || paintRemove.value !== null || paintHair.value !== null,
   )
   const canUndo = computed(() => undoStack.value.length > 0)
   const canRedo = computed(() => redoStack.value.length > 0)
@@ -126,6 +169,7 @@ export function useCutout(options: {
       paintAdd: paintAdd.value,
       paintRemove: paintRemove.value,
       hasPaint: hasPaint.value,
+      paintHair: paintHair.value,
     }
   }
 
@@ -138,6 +182,7 @@ export function useCutout(options: {
     paintAdd.value = state.paintAdd
     paintRemove.value = state.paintRemove
     hasPaint.value = state.hasPaint
+    paintHair.value = state.paintHair
     version.value += 1
     const image = options.target.value
     if (image && image.id === state.imageId) {
@@ -182,6 +227,7 @@ export function useCutout(options: {
     restore(EMPTY_STATE)
     undoStack.value = []
     redoStack.value = []
+    refined.value = null
   }
 
   /** 开始在这张图上选：换了图片就从头来。 */
@@ -298,17 +344,22 @@ export function useCutout(options: {
     return canvas
   }
 
-  /** 开始涂一笔：记下涂抹前的选区，两层各复制一份再画（旧的留给撤销）。 */
-  function beginStroke(image: StitchImage): void {
+  /** 开始涂一笔：记下涂抹前的选区，要改的层复制一份再画（旧的留给撤销）。 */
+  function beginStroke(image: StitchImage, layer: CutoutStrokeLayer = 'select'): void {
     useImage(image)
     record()
+    strokeLayer = layer
+    if (layer === 'hair') {
+      paintHair.value = markRaw(paintHair.value ? cloneCanvas(paintHair.value) : blankLayer())
+      return
+    }
     paintAdd.value = markRaw(paintAdd.value ? cloneCanvas(paintAdd.value) : blankLayer())
     paintRemove.value = markRaw(paintRemove.value ? cloneCanvas(paintRemove.value) : blankLayer())
   }
 
   /**
    * 涂一段（原图坐标、原图像素半径）：加选涂进「加选层」并从「减选层」擦掉，减选反过来，
-   * 所以后涂的总是生效。
+   * 所以后涂的总是生效。涂发丝标记时 subtract 是擦掉标记。
    */
   function strokeTo(
     from: { x: number; y: number },
@@ -317,14 +368,21 @@ export function useCutout(options: {
     subtract: boolean,
   ): void {
     const scale = space.value?.scale ?? 1
+    const a = { x: from.x * scale, y: from.y * scale }
+    const b = { x: to.x * scale, y: to.y * scale }
+    const r = radius * scale
+    if (strokeLayer === 'hair') {
+      if (paintHair.value) {
+        paintAlphaStroke(paintHair.value, a, b, r, subtract)
+        version.value += 1
+      }
+      return
+    }
     const add = paintAdd.value
     const remove = paintRemove.value
     if (!add || !remove) {
       return
     }
-    const a = { x: from.x * scale, y: from.y * scale }
-    const b = { x: to.x * scale, y: to.y * scale }
-    const r = radius * scale
     paintAlphaStroke(subtract ? remove : add, a, b, r, false)
     paintAlphaStroke(subtract ? add : remove, a, b, r, true)
     if (!subtract) {
@@ -344,7 +402,98 @@ export function useCutout(options: {
     paintAdd.value = null
     paintRemove.value = null
     hasPaint.value = false
+    paintHair.value = null
     version.value += 1
+  }
+
+  /** 松手：这一笔结束，标了发丝就开始细化。 */
+  function endStroke(): void {
+    strokeLayer = null
+    scheduleRefine()
+  }
+
+  /** 「细化整圈边缘」：把选区边缘 radius（原图像素）宽的一圈都标成发丝，整圈毛边按颜色细化。可撤销。 */
+  function addEdgeBand(radius: number): void {
+    const base = composeSelection(document.createElement('canvas'))
+    if (!base) {
+      return
+    }
+    record()
+    const band = selectionEdgeBand(base, Math.max(1, radius * (space.value?.scale ?? 1)))
+    base.width = 0
+    const layer = paintHair.value ? cloneCanvas(paintHair.value) : blankLayer()
+    layer.getContext('2d')?.drawImage(band, 0, 0)
+    band.width = 0
+    paintHair.value = markRaw(layer)
+    version.value += 1
+  }
+
+  /** 选区改了之后（且没在涂）过一会儿细化发丝；连着改时只算最后一次。 */
+  function scheduleRefine(): void {
+    if (refineTimer !== null) {
+      clearTimeout(refineTimer)
+      refineTimer = null
+    }
+    if (!paintHair.value || strokeLayer !== null) {
+      return
+    }
+    refineTimer = setTimeout(() => {
+      refineTimer = null
+      void refineCurrent()
+    }, REFINE_DELAY)
+  }
+
+  /** 按当前选区版本细化；同一版本只算一次，算到一半选区又改了，结果作废。 */
+  function refineCurrent(): Promise<CutoutSelection | null> {
+    const key = version.value
+    if (refined.value?.version === key) {
+      return Promise.resolve({ mask: refined.value.canvas, edgeColors: refined.value.edgeColors })
+    }
+    if (refining?.version === key) {
+      return refining.promise
+    }
+    const hair = paintHair.value
+    const image = options.target.value
+    const source = image ? getBaseSource(image) : null
+    if (!hair || !image || image.id !== pointImageId.value || !source || !space.value) {
+      return Promise.resolve(null)
+    }
+    const base = composeSelection(document.createElement('canvas')) ?? blankLayer()
+    refiningCount.value += 1
+    const promise = refineSelectionEdges(source, image.width, image.height, base, hair, options.reference.value)
+      .then(({ mask, colors }) => {
+        if (version.value !== key) {
+          mask.width = 0
+          return null
+        }
+        if (refined.value) {
+          refined.value.canvas.width = 0
+          refined.value.tint.width = 0
+        }
+        // 颜色层可能已随「只留选区」挂到图片上，不在这里释放
+        const edgeColors = colors ? markRaw({ base: source, canvas: markRaw(colors) }) : null
+        refined.value = {
+          version: key,
+          canvas: markRaw(mask),
+          tint: markRaw(tintSelection(mask, accentRgb())),
+          edgeColors,
+        }
+        return { mask, edgeColors }
+      })
+      .catch((error: unknown) => {
+        console.error('细化发丝失败', error)
+        options.onError(messageOf(error))
+        return null
+      })
+      .finally(() => {
+        base.width = 0
+        refiningCount.value -= 1
+        if (refining?.version === key) {
+          refining = null
+        }
+      })
+    refining = { version: key, promise }
+    return promise
   }
 
   function levelCanvas(alpha: Uint8ClampedArray): HTMLCanvasElement | null {
@@ -396,19 +545,66 @@ export function useCutout(options: {
 
   const highlight = computed(() => {
     // 涂抹时画布原地改、解码结果异步到达，靠版本号重算。
-    void version.value
+    const current = version.value
     const imageId = pointImageId.value
-    const selection = imageId ? composeSelection(selectionTarget) : null
-    if (!imageId || !selection) {
+    if (!imageId || !space.value) {
       return null
     }
-    return { imageId, overlay: markRaw(tintSelection(selection, accentRgb(), highlightTarget)) }
+    const color = accentRgb()
+    const hair = paintHair.value
+    const last = hair ? refined.value : null
+    // 发丝细化好了就显示细化后的选区（原图分辨率，能看到一根根的胡须）
+    if (last?.version === current) {
+      return { imageId, layers: [{ canvas: last.tint, opacity: 1 }] }
+    }
+    const layers: Array<{ canvas: HTMLCanvasElement; opacity: number }> = []
+    if (last) {
+      // 正在改发丝标记：先接着显示上一次的细化结果，免得已经细化好的胡须变回一片
+      layers.push({ canvas: last.tint, opacity: 1 })
+    } else {
+      const selection = composeSelection(selectionTarget)
+      if (selection) {
+        layers.push({ canvas: markRaw(tintSelection(selection, color, highlightTarget)), opacity: 1 })
+      }
+    }
+    if (hair) {
+      // 还没细化完：发丝标记淡淡地盖一层，表示这里会按颜色重算
+      layers.push({ canvas: markRaw(tintSelection(hair, color, hairTintTarget)), opacity: PENDING_HAIR_OPACITY })
+    }
+    return layers.length > 0 ? { imageId, layers } : null
   })
 
-  /** 当前选区做成一张新画布（选区坐标，alpha 表示），交给调用方合到遮罩上。 */
-  function selectionCanvas(): HTMLCanvasElement | null {
-    return composeSelection(document.createElement('canvas'))
+  /**
+   * 当前选区做成一张新画布（alpha 表示），交给调用方合到遮罩上。标了发丝时等细化算完，
+   * 返回原图尺寸的细化结果；否则是选区坐标的画布（调用方会放大到原图）。
+   */
+  async function selectionCanvas(): Promise<CutoutSelection | null> {
+    if (paintHair.value && hasSelection.value) {
+      if (refineTimer !== null) {
+        clearTimeout(refineTimer)
+        refineTimer = null
+      }
+      const result = await refineCurrent()
+      if (result) {
+        return { mask: cloneCanvas(result.mask), edgeColors: result.edgeColors }
+      }
+    }
+    const mask = composeSelection(document.createElement('canvas'))
+    return mask ? { mask, edgeColors: null } : null
   }
+
+  // 选区一改（涂完一笔、点的解码结果到了、撤销、清空）就重新细化发丝。
+  watch(version, scheduleRefine)
+  // 换了参考色：标了发丝的按新颜色重算（参考色是设置，不进撤销记录）
+  watch(
+    () => options.reference.value,
+    () => {
+      if (paintHair.value) {
+        version.value += 1
+      }
+    },
+    { deep: true },
+  )
 
   // 选中「抠图」工具后先在后台分析当前图片，点下去时就不用等编码。
   watch(
@@ -450,7 +646,13 @@ export function useCutout(options: {
     setLevel,
     beginStroke,
     strokeTo,
+    endStroke,
     clearSelection,
+    addEdgeBand,
+    /** 有没有发丝标记 */
+    hasHair: computed(() => paintHair.value !== null),
+    /** 选区版本：每改一次加一（应用选区时用它判断等待期间选区变没变） */
+    selectionVersion: computed(() => version.value),
     undo,
     redo,
     reset,

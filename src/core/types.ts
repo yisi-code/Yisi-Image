@@ -94,6 +94,17 @@ export interface ImageMatte {
   /** 最近一次是怎么得到的：去除背景，或点选抠图 */
   source: 'remove-background' | 'cutout'
   mask: HTMLCanvasElement
+  /**
+   * 细化发丝 / 边缘时扣掉背景色后的颜色（原图尺寸，只在半透明的毛边处不透明），合成时盖在底图上；
+   * base 是算它时的底图，底图换了（如之后又清晰化）就不再用。
+   */
+  edgeColors?: MatteEdgeColors
+}
+
+/** 抠图边缘去色后的颜色层，见 ImageMatte.edgeColors */
+export interface MatteEdgeColors {
+  base: CanvasImageSource
+  canvas: HTMLCanvasElement
 }
 
 /**

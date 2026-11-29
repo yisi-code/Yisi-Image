@@ -13,6 +13,7 @@ export interface ToastInput {
   tone: ToastTone
   title: string
   message?: string
+  /** 多久后自动关闭（毫秒）；不给或为 0 时常驻，只能手动关闭，免得来不及看完 */
   duration?: number
 }
 
@@ -39,6 +40,13 @@ export function useToasts() {
   }
 
   function push(input: ToastInput): string {
+    // 同样的提示已经在显示：不再叠一条（例如修边时每涂一笔都提示同一句）
+    const same = toasts.value.find(
+      (toast) => toast.tone === input.tone && toast.title === input.title && toast.message === input.message,
+    )
+    if (same) {
+      return same.id
+    }
     sequence += 1
     const id = `toast-${Date.now()}-${sequence}`
 
@@ -59,8 +67,7 @@ export function useToasts() {
       },
     ]
 
-    const duration = input.duration ?? (input.tone === 'error' ? 5600 : 3200)
-    // duration 为 0 表示保留到用户手动关闭。
+    const duration = input.duration ?? 0
     if (duration > 0) {
       const timer = window.setTimeout(() => dismiss(id), duration)
       timers.set(id, timer)

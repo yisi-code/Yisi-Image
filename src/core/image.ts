@@ -152,6 +152,11 @@ export function getImageSource(image: StitchImage): CanvasImageSource | null {
     return base
   }
   context.drawImage(base, 0, 0, width, height)
+  const edgeColors = image.matte?.edgeColors
+  if (edgeColors && edgeColors.base === base) {
+    // 毛边处换成扣掉背景色后的颜色，换底色时不泛原背景的颜色
+    context.drawImage(edgeColors.canvas, 0, 0, width, height)
+  }
   context.globalCompositeOperation = 'destination-in'
   context.imageSmoothingEnabled = true
   context.imageSmoothingQuality = 'high'
