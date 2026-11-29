@@ -238,23 +238,67 @@ export function accentRgb(): [number, number, number] {
     : [15, 118, 110]
 }
 
-/** 预览里的选区高亮：选区内盖一层半透明的 color。 */
-export function highlightCanvas(
-  alpha: ArrayLike<number>,
-  width: number,
-  height: number,
+/**
+ * 把选区（alpha 表示）着色成预览高亮：选区内盖一层半透明的 color。
+ * target 给了就画在它上面（尺寸跟着选区），涂抹时逐帧重画不必每次新建画布。
+ */
+export function tintSelection(
+  selection: HTMLCanvasElement,
   color: readonly [number, number, number],
+  target: HTMLCanvasElement = createCanvas(selection.width, selection.height),
 ): HTMLCanvasElement {
+  target.width = selection.width
+  target.height = selection.height
+  const context = context2d(target)
+  context.clearRect(0, 0, target.width, target.height)
+  context.fillStyle = `rgba(${color[0]}, ${color[1]}, ${color[2]}, 0.5)`
+  context.fillRect(0, 0, target.width, target.height)
+  context.globalCompositeOperation = 'destination-in'
+  context.drawImage(selection, 0, 0)
+  context.globalCompositeOperation = 'source-over'
+  return target
+}
+
+/** 新建一张整张不透明的遮罩（还没抠过的图开始擦除时用）。 */
+export function opaqueMask(width: number, height: number): HTMLCanvasElement {
   const canvas = createCanvas(width, height)
-  const image = new ImageData(width, height)
-  for (let index = 0; index < width * height; index += 1) {
-    image.data[index * 4] = color[0]
-    image.data[index * 4 + 1] = color[1]
-    image.data[index * 4 + 2] = color[2]
-    image.data[index * 4 + 3] = Math.round(alpha[index] * 0.5)
-  }
-  context2d(canvas).putImageData(image, 0, 0)
+  const context = context2d(canvas)
+  context.fillStyle = '#ffffff'
+  context.fillRect(0, 0, width, height)
   return canvas
+}
+
+/** 复制一张画布（撤销记录要留住涂抹前的样子）。 */
+export function cloneCanvas(source: HTMLCanvasElement): HTMLCanvasElement {
+  const canvas = createCanvas(source.width, source.height)
+  context2d(canvas).drawImage(source, 0, 0)
+  return canvas
+}
+
+/**
+ * 在 alpha 画布上涂一段圆头线：erase 为 false 时涂成不透明（加进选区 / 恢复原图），
+ * 为 true 时擦成透明（减出选区 / 擦除）。坐标与半径都是这张画布的像素。
+ */
+export function paintAlphaStroke(
+  canvas: HTMLCanvasElement,
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+  radius: number,
+  erase: boolean,
+): void {
+  const context = context2d(canvas)
+  context.save()
+  context.globalCompositeOperation = erase ? 'destination-out' : 'source-over'
+  context.strokeStyle = '#ffffff'
+  context.fillStyle = '#ffffff'
+  context.lineCap = 'round'
+  context.lineJoin = 'round'
+  context.lineWidth = Math.max(1, radius * 2)
+  context.beginPath()
+  context.moveTo(from.x, from.y)
+  context.lineTo(to.x + (from.x === to.x && from.y === to.y ? 0.01 : 0), to.y)
+  context.stroke()
+  context.restore()
 }
 
 const sourceTokens = new WeakMap<object, number>()

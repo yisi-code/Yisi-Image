@@ -4,6 +4,7 @@ import {
   combineMatte,
   foregroundContrast,
   isOpaqueMatte,
+  levelIndexFor,
   logitsToAlpha,
   matteProbeImage,
   outputToAlpha,
@@ -88,5 +89,13 @@ describe('matte outputs', () => {
     expect(Array.from(combineMatte(null, selection, 'keep'))).toEqual([255, 0, 255, 255])
     expect(isOpaqueMatte([255, 252])).toBe(true)
     expect(isOpaqueMatte([255, 10])).toBe(false)
+  })
+
+  it('maps each point level onto the available mask levels', () => {
+    expect([0, 1, 2].map((level) => levelIndexFor(level as 0 | 1 | 2, 3))).toEqual([0, 1, 2])
+    // 只有两档时「细部」「部位」都取小的那档，「整体」取大的
+    expect([0, 1, 2].map((level) => levelIndexFor(level as 0 | 1 | 2, 2))).toEqual([0, 0, 1])
+    expect(levelIndexFor(0, 1)).toBe(0)
+    expect(levelIndexFor(2, 0)).toBe(-1)
   })
 })

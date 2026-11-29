@@ -224,6 +224,33 @@ export function pickMaskLevels(areas: readonly number[]): number[] {
   return result.length > 0 ? result : [sorted[sorted.length - 1] ?? 0]
 }
 
+/** 抠图点的作用范围：0 细部、1 部位、2 整体 */
+export type CutoutLevel = 0 | 1 | 2
+
+/** 标记上显示的字与按钮上的名字 */
+export const CUTOUT_LEVELS: ReadonlyArray<{ value: CutoutLevel; name: string; short: string }> = [
+  { value: 0, name: '细部', short: '细' },
+  { value: 1, name: '部位', short: '部' },
+  { value: 2, name: '整体', short: '整' },
+]
+
+/** 抠图的一个点：原图坐标，加选或减选，以及它自己的作用范围 */
+export interface CutoutPoint extends SegmentPoint {
+  id: string
+  level: CutoutLevel
+}
+
+/**
+ * 某个点想要的范围对应解码结果里的第几档：结果按面积从小到大，可能少于三档（面积相近的合并了），
+ * 「整体」总是取最大那档，档数不够时往小的一侧收拢。
+ */
+export function levelIndexFor(level: CutoutLevel, count: number): number {
+  if (count <= 0) {
+    return -1
+  }
+  return Math.min(count - 1, Math.max(0, level - (3 - count)))
+}
+
 /**
  * SAM 的 logits → 0–255 透明度：以 0 为界（与 SAM 官方的二值化一致），只在 ±LOGIT_SOFT_BAND 内线性过渡，
  * 边缘留一点柔化。不用 sigmoid：大片只略小于 0 的区域会变成 20%–40% 的半透明残影（实测排除掉的玻璃留下灰影）。

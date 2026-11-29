@@ -48,9 +48,11 @@ import {
 } from '../core/sharpenEngine'
 import type { AiModelChoice, AiModelInfo, SharpenAiState } from '../core/sharpenEngine'
 import { useCutout } from '../composables/useCutout'
+import type { CutoutSelectionState } from '../composables/useCutout'
 import { useFileDrop } from '../composables/useFileDrop'
-import { applySelection, removeBackground } from '../core/matteEngine'
+import { applySelection, cloneCanvas, opaqueMask, paintAlphaStroke, removeBackground } from '../core/matteEngine'
 import type { MatteModelChoice, SegmentModelChoice } from '../core/matteEngine'
+import { CUTOUT_LEVELS } from '../core/matte'
 import type { CutoutMode } from '../core/matte'
 import {
   cloneAnnotations,
@@ -344,12 +346,20 @@ interface HistoryEntry {
   imageId: string
   before: StitchAnnotation[]
   after: StitchAnnotation[]
-  /** 抠图 / 去除背景这一步：遮罩前后（null 表示整张不透明）；有它时标注不变 */
-  matte?: { before: ImageMatte | null; after: ImageMatte | null }
+  /**
+   * 抠图 / 去除背景 / 修边这一步：遮罩前后（null 表示整张不透明）；有它时标注不变。
+   * selection 是应用选区前的选区，撤销时一并恢复，可以改了再应用，不用重新点选。
+   */
+  matte?: { before: ImageMatte | null; after: ImageMatte | null; selection?: CutoutSelectionState }
 }
 
-/** 撤销记录里最多留几步抠图（每步一张原图尺寸的遮罩画布，占内存） */
-const MAX_MATTE_HISTORY = 5
+/**
+ * 撤销记录里抠图步骤的内存预算：每步留一张原图尺寸的遮罩画布。
+ * 最近 MIN_MATTE_HISTORY 步总是保留；再早的在超过步数或总像素时拿掉。
+ */
+const MIN_MATTE_HISTORY = 3
+const MAX_MATTE_HISTORY = 30
+const MAX_MATTE_HISTORY_PIXELS = 120_000_000
 
 interface AnnotationToolOption {
   value: AnnotationTool
@@ -376,7 +386,7 @@ const ANNOTATION_TOOLS: AnnotationToolOption[] = [
   {
     value: 'cutout',
     name: '抠图',
-    tip: '抠图（点要保留的物体，可选细部 / 部位 / 整体；Alt + 点击排除）',
+    tip: '抠图（点选、涂抹圈出选区后只留或删除；修边直接恢复 / 擦除；每一步可撤销）',
     icon: Scissors,
   },
   {
@@ -586,11 +596,33 @@ const activeItem = computed(
 const activeBlank = computed(() =>
   activeImage.value?.kind === 'blank' ? activeImage.value : null,
 )
-const canUndo = computed(() => undoStack.value.length > 0 && !isHealing.value)
-const canRedo = computed(() => redoStack.value.length > 0 && !isHealing.value)
+const canUndo = computed(
+  () => !isHealing.value && (undoStack.value.length > 0 || (annotationTool.value === 'cutout' && cutout.canUndo.value)),
+)
+const canRedo = computed(
+  () => !isHealing.value && (redoStack.value.length > 0 || (annotationTool.value === 'cutout' && cutout.canRedo.value)),
+)
 const isPaintingTool = computed(
   () => annotationTool.value === 'brush' || annotationTool.value === 'eraser' || annotationTool.value === 'heal',
 )
+/** 抠图的涂抹、修边也用笔刷 */
+const isCutoutBrush = computed(() => annotationTool.value === 'cutout' && cutoutMethod.value !== 'point')
+/** 工具栏上的笔触粗细：标注工具用标注粗细，抠图笔刷用自己的（范围更大） */
+const brushRange = computed(() =>
+  isCutoutBrush.value
+    ? { min: CUTOUT_BRUSH_MIN, max: CUTOUT_BRUSH_MAX }
+    : { min: MIN_BRUSH_WIDTH, max: MAX_BRUSH_WIDTH },
+)
+const brushWidth = computed({
+  get: () => (isCutoutBrush.value ? cutoutBrushWidth.value : annotationWidth.value),
+  set: (value: number) => {
+    if (isCutoutBrush.value) {
+      cutoutBrushWidth.value = value
+    } else {
+      annotationWidth.value = value
+    }
+  },
+})
 const healPercent = computed(() => `${Math.round(healProgress.value * 100)}%`)
 /** 修瑕进行中提示里的引擎名：开始时记下，计算期间设置变了也不跟着变。 */
 const healEngineLabel = ref('')
@@ -712,6 +744,16 @@ const textEditorLayout = computed(() => {
 
 const toolCursorStyle = computed<Record<string, string> | null>(() => {
   const point = cursorPoint.value
+  if (point && isCutoutBrush.value) {
+    // 抠图笔刷的直径就是屏幕像素
+    return {
+      left: `${point.x}px`,
+      top: `${point.y}px`,
+      width: `${cutoutBrushWidth.value}px`,
+      height: `${cutoutBrushWidth.value}px`,
+      '--cursor-color': cutoutSubtract.value ? 'var(--danger)' : 'var(--accent)',
+    }
+  }
   if (!point || !isPaintingTool.value || isHealing.value) {
     return null
   }
@@ -849,10 +891,14 @@ function commitHistory(
 }
 
 function undo(): void {
-  if (isHealing.value) {
+  if (isHealing.value || cutoutStroke) {
     return
   }
   lastHealed.value = null
+  // 抠图工具里先撤销选区上的操作（点、范围、涂抹、清空），撤完了再撤销已经应用到图片上的。
+  if (annotationTool.value === 'cutout' && cutout.undo()) {
+    return
+  }
   while (undoStack.value.length > 0) {
     const entry = undoStack.value.pop()
     if (!entry) {
@@ -864,6 +910,9 @@ function undo(): void {
     }
     if (entry.matte) {
       replaceMatte(image, entry.matte.before)
+      if (entry.matte.selection) {
+        cutout.restoreWithHistory(entry.matte.selection)
+      }
     } else {
       image.annotations = cloneAnnotations(entry.before)
     }
@@ -874,10 +923,13 @@ function undo(): void {
 }
 
 function redo(): void {
-  if (isHealing.value) {
+  if (isHealing.value || cutoutStroke) {
     return
   }
   lastHealed.value = null
+  if (annotationTool.value === 'cutout' && cutout.redo()) {
+    return
+  }
   while (redoStack.value.length > 0) {
     const entry = redoStack.value.pop()
     if (!entry) {
@@ -889,6 +941,9 @@ function redo(): void {
     }
     if (entry.matte) {
       replaceMatte(image, entry.matte.after)
+      if (entry.matte.selection) {
+        cutout.reset()
+      }
     } else {
       image.annotations = cloneAnnotations(entry.after)
     }
@@ -905,25 +960,51 @@ function replaceMatte(image: StitchImage, matte: ImageMatte | null): void {
   scheduleRender()
 }
 
-/** 抠图 / 去除背景改了遮罩：换上并记进撤销记录（Ctrl+Z 可撤回）。 */
-function setMatte(image: StitchImage, mask: HTMLCanvasElement | null, source: ImageMatte['source']): void {
+/** 抠图 / 去除背景改了遮罩：换上并记进撤销记录（Ctrl+Z 可撤回）。selection 是应用前的选区。 */
+function setMatte(
+  image: StitchImage,
+  mask: HTMLCanvasElement | null,
+  source: ImageMatte['source'],
+  selection?: CutoutSelectionState,
+): void {
   const before = image.matte ?? null
   const after: ImageMatte | null = mask ? markRaw({ source, mask: markRaw(mask) }) : null
   if (!before && !after) {
     return
   }
   replaceMatte(image, after)
+  pushMatteHistory(image, before, after, selection)
+}
+
+/** 记一步遮罩变化；抠图步骤按内存预算只留最近若干步。 */
+function pushMatteHistory(
+  image: StitchImage,
+  before: ImageMatte | null,
+  after: ImageMatte | null,
+  selection?: CutoutSelectionState,
+): void {
   undoStack.value.push({
     imageId: image.id,
     before: image.annotations,
     after: image.annotations,
-    matte: { before, after },
+    matte: { before, after, ...(selection ? { selection } : {}) },
   })
-  // 抠图步骤只留最近几步，再早的从撤销记录里拿掉。
   const matteEntries = undoStack.value.filter((entry) => entry.matte)
-  if (matteEntries.length > MAX_MATTE_HISTORY) {
-    const oldest = matteEntries[0]
-    undoStack.value = undoStack.value.filter((entry) => entry !== oldest)
+  const pixelsOf = (entry: HistoryEntry) => {
+    const mask = entry.matte?.before?.mask
+    return mask ? mask.width * mask.height : 0
+  }
+  let total = matteEntries.reduce((sum, entry) => sum + pixelsOf(entry), 0)
+  const dropped = new Set<HistoryEntry>()
+  for (const entry of matteEntries.slice(0, Math.max(0, matteEntries.length - MIN_MATTE_HISTORY))) {
+    if (matteEntries.length - dropped.size <= MAX_MATTE_HISTORY && total <= MAX_MATTE_HISTORY_PIXELS) {
+      break
+    }
+    dropped.add(entry)
+    total -= pixelsOf(entry)
+  }
+  if (dropped.size > 0) {
+    undoStack.value = undoStack.value.filter((entry) => !dropped.has(entry))
   }
   if (undoStack.value.length > MAX_HISTORY) {
     undoStack.value.shift()
@@ -945,8 +1026,8 @@ function startWidthAdjust(): void {
 /** 输入过程中只接受范围内的数，避免输入「1」准备打「15」时被立即改成 2。 */
 function onWidthInput(event: Event): void {
   const value = Number((event.target as HTMLInputElement).value)
-  if (Number.isFinite(value) && value >= MIN_BRUSH_WIDTH && value <= MAX_BRUSH_WIDTH) {
-    annotationWidth.value = Math.round(value)
+  if (Number.isFinite(value) && value >= brushRange.value.min && value <= brushRange.value.max) {
+    brushWidth.value = Math.round(value)
   }
 }
 
@@ -954,9 +1035,9 @@ function commitWidthInput(event: Event): void {
   const input = event.target as HTMLInputElement
   const value = Number(input.value)
   if (Number.isFinite(value) && input.value.trim() !== '') {
-    annotationWidth.value = Math.min(MAX_BRUSH_WIDTH, Math.max(MIN_BRUSH_WIDTH, Math.round(value)))
+    brushWidth.value = Math.min(brushRange.value.max, Math.max(brushRange.value.min, Math.round(value)))
   }
-  input.value = String(annotationWidth.value)
+  input.value = String(brushWidth.value)
 }
 
 function setTool(tool: AnnotationTool): void {
@@ -2015,6 +2096,10 @@ function onPointerDown(event: PointerEvent): void {
   if (event.button !== 0) {
     return
   }
+  if (annotationTool.value === 'cutout' && cutoutMethod.value !== 'point') {
+    beginCutoutStroke(event)
+    return
+  }
   if (annotationTool.value !== 'select' && annotationTool.value !== 'adjust' && annotationTool.value !== 'cutout') {
     beginDrawing(event)
     return
@@ -2043,7 +2128,7 @@ function onPointerDown(event: PointerEvent): void {
 
 function updateToolCursor(event: PointerEvent): void {
   const viewport = viewportRef.value
-  if (!isPaintingTool.value || !viewport || event.target !== canvasRef.value) {
+  if (!(isPaintingTool.value || isCutoutBrush.value) || !viewport || event.target !== canvasRef.value) {
     cursorPoint.value = null
     return
   }
@@ -2057,6 +2142,10 @@ function hideToolCursor(): void {
 
 function onPointerMove(event: PointerEvent): void {
   updateToolCursor(event)
+  if (cutoutStroke) {
+    moveCutoutStroke(event)
+    return
+  }
   if (isDrawing.value && event.pointerId === drawingPointerId) {
     appendDrawing(event)
     return
@@ -2092,6 +2181,10 @@ function handleSelectClick(event: PointerEvent): void {
 }
 
 function onPointerUp(event: PointerEvent): void {
+  if (cutoutStroke) {
+    endCutoutStroke(event)
+    return
+  }
   if (isDrawing.value && event.pointerId === drawingPointerId) {
     finishDrawing()
     return
@@ -2140,7 +2233,6 @@ function onViewportKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     cancelText()
     cancelCrop()
-    cutout.clear()
     return
   }
   if (event.key === 'Enter' && cropDraft.value) {
@@ -2153,9 +2245,9 @@ function onViewportKeydown(event: KeyboardEvent): void {
     applyCutout('keep')
     return
   }
-  if (annotationTool.value === 'cutout' && event.key === 'Backspace' && cutoutTarget.value) {
+  if (annotationTool.value === 'cutout' && event.key === 'Backspace') {
     event.preventDefault()
-    cutout.undoPoint(cutoutTarget.value)
+    cutout.undo()
     return
   }
   if (event.key === '+' || event.key === '=') {
@@ -2362,14 +2454,46 @@ function resetSharpen(): void {
 const cutoutTarget = computed<StitchImage | null>(() =>
   sharpenTarget.value?.kind === 'image' ? sharpenTarget.value : null,
 )
-/** 点下去加的是保留点还是排除点；按住 Alt 临时反过来 */
-const cutoutPointMode = ref<'keep' | 'exclude'>('keep')
+/**
+ * 抠图的三种方式：点选（点一下让模型选物体）、涂抹（直接涂出 / 擦出选区）、修边（在抠好的结果上直接
+ * 恢复原图或擦成透明，不经过选区）。前两种圈出选区后再「只留选区」或「删除选区」。
+ */
+type CutoutMethod = 'point' | 'brush' | 'refine'
+const CUTOUT_METHODS: Array<{ value: CutoutMethod; label: string; tip: string }> = [
+  { value: 'point', label: '点选', tip: '点一下物体，按点的范围（细部 / 部位 / 整体）选中' },
+  { value: 'brush', label: '涂抹', tip: '直接涂出要选的区域，或擦掉多选进来的部分' },
+  { value: 'refine', label: '修边', tip: '在抠好的结果上直接涂：恢复原图，或擦成透明' },
+]
+const cutoutMethod = ref<CutoutMethod>('point')
+/** 加选 / 减选（修边时是恢复 / 擦除）；按住 Alt 临时反过来 */
+const cutoutSubtract = ref(false)
+/** 涂抹与修边的笔刷直径（屏幕像素） */
+const cutoutBrushWidth = ref(40)
+const CUTOUT_BRUSH_MIN = 4
+const CUTOUT_BRUSH_MAX = 200
+const cutoutSignLabels = computed(() =>
+  cutoutMethod.value === 'refine' ? { add: '恢复', subtract: '擦除' } : { add: '加选', subtract: '减选' },
+)
 const cutout = useCutout({
   target: cutoutTarget,
   active: computed(() => annotationTool.value === 'cutout'),
   choice: computed(() => props.segmentModel),
   onError: (message) => emit('matte-failed', `抠图：${message}`),
 })
+/** 正在涂的一笔（涂抹选区或修边） */
+let cutoutStroke: {
+  pointerId: number
+  image: StitchImage
+  item: StitchLayout['items'][number]
+  last: AnnotationPoint
+  radius: number
+  subtract: boolean
+  method: 'brush' | 'refine'
+  /** 修边：这一笔之前的遮罩（撤销用） */
+  before: ImageMatte | null
+  /** 修边：这一笔正在画的遮罩 */
+  working: HTMLCanvasElement | null
+} | null = null
 /** 正在去除背景的图片编号与进度 */
 const removingId = ref<string | null>(null)
 const removeProgress = ref(0)
@@ -2381,16 +2505,23 @@ const cutoutHint = computed(() => {
   if (!cutoutTarget.value) {
     return sharpenTarget.value?.kind === 'blank' ? '空白页不能抠图' : '先选中一张图片'
   }
+  const sign = cutoutSubtract.value ? cutoutSignLabels.value.subtract : cutoutSignLabels.value.add
+  if (cutoutMethod.value === 'refine') {
+    return `涂抹${sign}（Alt 反过来）`
+  }
+  if (cutoutMethod.value === 'brush') {
+    return `涂抹${sign}（Alt 反过来）`
+  }
   if (!props.segmentModel.ready) {
-    return '抠图模型还不能用'
+    return '抠图模型还不能用，可以先用涂抹'
   }
   if (cutout.phase.value === 'encoding') {
     return `正在分析画面 ${cutoutPercent.value}`
   }
-  if (cutout.points.value.length === 0) {
-    return cutoutPointMode.value === 'keep' ? '点要保留的物体' : '点要排除的地方'
+  if (cutout.phase.value === 'decoding') {
+    return '正在选取…'
   }
-  return cutout.phase.value === 'decoding' ? '正在选取…' : ''
+  return cutout.points.value.length === 0 ? `点物体${sign}（Alt 反过来）` : ''
 })
 
 const removeDisabledReason = computed(() => {
@@ -2405,11 +2536,20 @@ const removeDisabledReason = computed(() => {
   return ''
 })
 
-/** 抠图工具下单击：在点中的图片上加一个保留点或排除点（拼接时点到别的图就改选那张）。 */
+/** 拼接时点到 / 涂到别的图片：改选那张。 */
+function focusCutoutImage(image: StitchImage): void {
+  if (!props.singleImage && image.id !== activeImageId.value) {
+    activeImageId.value = image.id
+    isHoldingActiveImage = true
+    emit('active-change', image.id)
+  }
+}
+
+/** 点选方式下单击：在点中的图片上加一个加选点或减选点（范围用当前选的那档）。 */
 function handleCutoutClick(event: PointerEvent): void {
   const press = selectPress
   selectPress = null
-  if (!press || press.pointerId !== event.pointerId) {
+  if (!press || press.pointerId !== event.pointerId || cutoutMethod.value !== 'point') {
     return
   }
   if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 4) {
@@ -2423,33 +2563,104 @@ function handleCutoutClick(event: PointerEvent): void {
   if (!hit || hit.image.kind !== 'image') {
     return
   }
-  if (!props.singleImage && hit.image.id !== activeImageId.value) {
-    activeImageId.value = hit.image.id
-    isHoldingActiveImage = true
-    emit('active-change', hit.image.id)
-  }
-  const positive = (cutoutPointMode.value === 'keep') !== event.altKey
-  cutout.addPoint(hit.image, { x: hit.point.x, y: hit.point.y, positive })
+  focusCutoutImage(hit.image)
+  cutout.addPoint(hit.image, hit.point, cutoutSubtract.value === event.altKey)
 }
 
-/** 用当前选区：保留选中的（其余变透明），或把选中的去掉。可撤销。 */
+/** 原图像素的笔刷半径：笔刷直径按屏幕像素设，随缩放换算。 */
+function cutoutRadiusFor(image: StitchImage): number {
+  return cutoutBrushWidth.value / 2 / Math.max(0.0001, annotationScale(image))
+}
+
+/** 涂抹或修边：按下开始一笔。 */
+function beginCutoutStroke(event: PointerEvent): void {
+  const hit = imageAtEvent(event)
+  if (!hit || hit.image.kind !== 'image' || isHealing.value) {
+    return
+  }
+  const method = cutoutMethod.value === 'refine' ? 'refine' : 'brush'
+  const subtract = cutoutSubtract.value !== event.altKey
+  const image = hit.image
+  // 修边时还没抠过的图「恢复」不会有变化，不开始这一笔。
+  if (method === 'refine' && !subtract && !image.matte) {
+    emit('matte-notice', '这张图还没有抠过，「恢复」没有可恢复的地方；要擦成透明请选「擦除」')
+    return
+  }
+  event.preventDefault()
+  if (event.currentTarget instanceof HTMLElement) {
+    event.currentTarget.setPointerCapture(event.pointerId)
+  }
+  focusCutoutImage(image)
+  const radius = cutoutRadiusFor(image)
+  let before: ImageMatte | null = null
+  let working: HTMLCanvasElement | null = null
+  if (method === 'brush') {
+    cutout.beginStroke(image)
+    cutout.strokeTo(hit.point, hit.point, radius, subtract)
+  } else {
+    before = image.matte ?? null
+    working = markRaw(before ? cloneCanvas(before.mask) : opaqueMask(image.width, image.height))
+    const refined: ImageMatte = { source: 'cutout', mask: working }
+    replaceMatte(image, markRaw(refined))
+    paintAlphaStroke(working, hit.point, hit.point, radius, subtract)
+    releaseMatteComposite(working)
+  }
+  cutoutStroke = { pointerId: event.pointerId, image, item: hit.item, last: hit.point, radius, subtract, method, before, working }
+  scheduleRender()
+}
+
+function moveCutoutStroke(event: PointerEvent): void {
+  const stroke = cutoutStroke
+  if (!stroke || stroke.pointerId !== event.pointerId) {
+    return
+  }
+  const point = pointForItem(event, stroke.item)
+  if (!point) {
+    return
+  }
+  if (stroke.method === 'brush') {
+    cutout.strokeTo(stroke.last, point, stroke.radius, stroke.subtract)
+  } else if (stroke.working) {
+    paintAlphaStroke(stroke.working, stroke.last, point, stroke.radius, stroke.subtract)
+    releaseMatteComposite(stroke.working)
+  }
+  stroke.last = point
+  scheduleRender()
+}
+
+function endCutoutStroke(event: PointerEvent): void {
+  const stroke = cutoutStroke
+  if (!stroke || stroke.pointerId !== event.pointerId) {
+    return
+  }
+  cutoutStroke = null
+  if (event.currentTarget instanceof HTMLElement && event.currentTarget.hasPointerCapture(event.pointerId)) {
+    event.currentTarget.releasePointerCapture(event.pointerId)
+  }
+  if (stroke.method === 'refine' && stroke.working) {
+    // 修边一笔就是一步撤销记录。
+    pushMatteHistory(stroke.image, stroke.before, stroke.image.matte ?? null)
+  }
+}
+
+/** 用当前选区：只留选区（其余变透明），或删除选区。选区跟着记进撤销记录，撤销后可以改了再应用。 */
 function applyCutout(mode: CutoutMode): void {
   const image = cutout.pointImageId.value ? findImage(cutout.pointImageId.value) : null
   const selection = cutout.selectionCanvas()
   if (!image || !selection) {
     return
   }
+  const before = cutout.snapshotWithHistory()
   const mask = applySelection(image.matte?.mask ?? null, selection, mode, image.width, image.height)
   selection.width = 0
-  setMatte(image, mask, 'cutout')
-  cutout.clear()
-  // 用完选区后下一次多半是重新选物体，点选方式回到「保留点」。
-  cutoutPointMode.value = 'keep'
+  setMatte(image, mask, 'cutout', before)
+  cutout.reset()
+  cutoutSubtract.value = false
   emit(
     'matte-notice',
     mode === 'keep'
-      ? '已保留选中部分，其余变透明；可在底栏换底色，Ctrl+Z 撤销'
-      : '已去掉选中部分；可继续点选，Ctrl+Z 撤销',
+      ? '已只留选区，其余变透明；可在底栏换底色，Ctrl+Z 撤销（选区会回来）'
+      : '已删除选区；可继续选，Ctrl+Z 撤销（选区会回来）',
   )
 }
 
@@ -2457,7 +2668,6 @@ function applyCutout(mode: CutoutMode): void {
 function restoreMatte(): void {
   const image = cutoutTarget.value
   if (image?.matte) {
-    cutout.clear()
     setMatte(image, null, 'cutout')
   }
 }
@@ -2512,9 +2722,20 @@ const cutoutMarkers = computed(() => {
   void zoom.value
   void offset.value
   void displaySize.value
-  return cutout.points.value.flatMap((point, index) => {
+  return cutout.points.value.flatMap((point) => {
     const position = toViewport(imageId, point.x, point.y)
-    return position ? [{ index, positive: point.positive, style: { left: `${position.x}px`, top: `${position.y}px` } }] : []
+    return position
+      ? [
+          {
+            id: point.id,
+            positive: point.positive,
+            short: CUTOUT_LEVELS[point.level].short,
+            name: `${point.positive ? '加选' : '减选'}点，范围：${CUTOUT_LEVELS[point.level].name}`,
+            selected: point.id === cutout.selectedPointId.value,
+            style: { left: `${position.x}px`, top: `${position.y}px` },
+          },
+        ]
+      : []
   })
 })
 
@@ -2823,129 +3044,50 @@ defineExpose({ focusImage })
         </button>
         <span class="annotation-separator" aria-hidden="true" />
         <template v-if="annotationTool === 'cutout'">
-          <span class="annotation-group" role="group" aria-label="点选方式">
+          <span class="annotation-group" role="group" aria-label="抠图方式">
             <button
-              v-tooltip="'点下去是要保留的物体（按住 Alt 临时改为排除）'"
+              v-for="method in CUTOUT_METHODS"
+              :key="method.value"
+              v-tooltip="method.tip"
               class="annotation-text-button"
-              :class="{ 'is-active': cutoutPointMode === 'keep' }"
+              :class="{ 'is-active': cutoutMethod === method.value }"
               type="button"
-              :aria-pressed="cutoutPointMode === 'keep'"
-              @click="cutoutPointMode = 'keep'"
+              :aria-pressed="cutoutMethod === method.value"
+              @click="cutoutMethod = method.value"
+            >
+              {{ method.label }}
+            </button>
+          </span>
+          <span class="annotation-separator" aria-hidden="true" />
+          <span class="annotation-group" role="group" :aria-label="`${cutoutSignLabels.add}或${cutoutSignLabels.subtract}`">
+            <button
+              v-tooltip="cutoutMethod === 'refine' ? '涂到的地方恢复成原图（按住 Alt 临时改为擦除）' : '点到 / 涂到的地方加进选区（按住 Alt 临时改为减选）'"
+              class="annotation-text-button"
+              :class="{ 'is-active': !cutoutSubtract }"
+              type="button"
+              :aria-pressed="!cutoutSubtract"
+              @click="cutoutSubtract = false"
             >
               <Plus :size="12" :stroke-width="2.2" />
-              保留点
+              {{ cutoutSignLabels.add }}
             </button>
             <button
-              v-tooltip="'点下去是要排除的地方，用来修掉多选进来的部分（按住 Alt 临时改为保留）'"
+              v-tooltip="cutoutMethod === 'refine' ? '涂到的地方擦成透明（按住 Alt 临时改为恢复）' : '点到 / 涂到的地方从选区里扣掉（按住 Alt 临时改为加选）'"
               class="annotation-text-button"
-              :class="{ 'is-active': cutoutPointMode === 'exclude' }"
+              :class="{ 'is-active': cutoutSubtract }"
               type="button"
-              :aria-pressed="cutoutPointMode === 'exclude'"
-              @click="cutoutPointMode = 'exclude'"
+              :aria-pressed="cutoutSubtract"
+              @click="cutoutSubtract = true"
             >
               <Minus :size="12" :stroke-width="2.2" />
-              排除点
+              {{ cutoutSignLabels.subtract }}
             </button>
           </span>
-          <template v-if="cutout.levelOptions.value.length > 0">
-            <span class="annotation-separator" aria-hidden="true" />
-            <button
-              v-for="level in cutout.levelOptions.value"
-              :key="level.index"
-              v-tooltip="`选区范围：${level.name}（同一个点可以选物体的一小块、一个部位或整体）`"
-              class="annotation-text-button"
-              :class="{ 'is-active': cutout.levelIndex.value === level.index }"
-              type="button"
-              :aria-pressed="cutout.levelIndex.value === level.index"
-              @click="cutout.setLevel(level.index)"
-            >
-              {{ level.name }}
-            </button>
-          </template>
-          <span class="annotation-separator" aria-hidden="true" />
-          <span class="annotation-group">
-            <button
-              v-tooltip="'只留下选中的部分，其余变透明（Enter）'"
-              class="annotation-text-button is-primary"
-              type="button"
-              :disabled="!cutout.hasSelection.value"
-              @click="applyCutout('keep')"
-            >
-              保留选中
-            </button>
-            <button
-              v-tooltip="'把选中的部分变透明'"
-              class="annotation-text-button"
-              type="button"
-              :disabled="!cutout.hasSelection.value"
-              @click="applyCutout('remove')"
-            >
-              去掉选中
-            </button>
-            <button
-              v-tooltip="'清掉选点重新选（Esc；Backspace 撤回最后一个点）'"
-              class="annotation-text-button"
-              type="button"
-              :disabled="cutout.points.value.length === 0"
-              @click="cutout.clear()"
-            >
-              清除选点
-            </button>
-            <button
-              v-tooltip="'去掉抠图与去除背景的结果，回到原图'"
-              class="annotation-text-button"
-              type="button"
-              :disabled="!cutoutTarget?.matte"
-              @click="restoreMatte"
-            >
-              <RotateCcw :size="13" :stroke-width="1.9" />
-              还原
-            </button>
-          </span>
-          <span v-if="cutoutHint" class="annotation-hint tnum">{{ cutoutHint }}</span>
         </template>
         <template v-else-if="annotationTool !== 'adjust'">
           <label v-tooltip="'标注颜色'" class="annotation-color">
             <input v-model="annotationColor" type="color" aria-label="标注颜色" />
           </label>
-          <label v-tooltip="'笔触粗细'" class="annotation-size">
-            <input
-              v-model.number="annotationWidth"
-              type="range"
-              :min="MIN_BRUSH_WIDTH"
-              :max="MAX_BRUSH_WIDTH"
-              step="1"
-              aria-label="笔触粗细"
-              @pointerdown="startWidthAdjust"
-            />
-            <span
-              v-if="isAdjustingWidth"
-              class="annotation-size-preview"
-              aria-hidden="true"
-            >
-              <span
-                class="annotation-size-dot"
-                :style="{
-                  width: `${annotationWidth}px`,
-                  height: `${annotationWidth}px`,
-                  background: annotationColor,
-                }"
-              />
-              <span class="tnum">{{ annotationWidth }} px</span>
-            </span>
-          </label>
-          <input
-            v-tooltip="`笔触粗细，可输入 ${MIN_BRUSH_WIDTH}–${MAX_BRUSH_WIDTH}`"
-            class="annotation-size-input tnum"
-            type="number"
-            :min="MIN_BRUSH_WIDTH"
-            :max="MAX_BRUSH_WIDTH"
-            step="1"
-            :value="annotationWidth"
-            aria-label="笔触粗细（像素）"
-            @input="onWidthInput"
-            @change="commitWidthInput"
-          />
         </template>
         <template v-else>
           <template v-if="!singleImage">
@@ -2971,6 +3113,108 @@ defineExpose({ focusImage })
             </button>
             <span class="annotation-separator" aria-hidden="true" />
           </template>
+        </template>
+        <template v-if="annotationTool !== 'adjust' && (annotationTool !== 'cutout' || isCutoutBrush)">
+          <label v-tooltip="isCutoutBrush ? '笔刷粗细' : '笔触粗细'" class="annotation-size">
+            <input
+              v-model.number="brushWidth"
+              type="range"
+              :min="brushRange.min"
+              :max="brushRange.max"
+              step="1"
+              :aria-label="isCutoutBrush ? '笔刷粗细' : '笔触粗细'"
+              @pointerdown="startWidthAdjust"
+            />
+            <span
+              v-if="isAdjustingWidth"
+              class="annotation-size-preview"
+              aria-hidden="true"
+            >
+              <span
+                class="annotation-size-dot"
+                :style="{
+                  width: `${Math.min(48, brushWidth)}px`,
+                  height: `${Math.min(48, brushWidth)}px`,
+                  background: isCutoutBrush ? 'var(--accent)' : annotationColor,
+                }"
+              />
+              <span class="tnum">{{ brushWidth }} px</span>
+            </span>
+          </label>
+          <input
+            v-tooltip="`${isCutoutBrush ? '笔刷' : '笔触'}粗细，可输入 ${brushRange.min}–${brushRange.max}`"
+            class="annotation-size-input tnum"
+            type="number"
+            :min="brushRange.min"
+            :max="brushRange.max"
+            step="1"
+            :value="brushWidth"
+            :aria-label="isCutoutBrush ? '笔刷粗细（像素）' : '笔触粗细（像素）'"
+            @input="onWidthInput"
+            @change="commitWidthInput"
+          />
+        </template>
+        <template v-if="annotationTool === 'cutout'">
+          <template v-if="cutoutMethod === 'point'">
+            <span class="annotation-separator" aria-hidden="true" />
+            <span class="annotation-group" role="group" aria-label="点的范围">
+              <button
+                v-for="level in CUTOUT_LEVELS"
+                :key="level.value"
+                v-tooltip="`范围：${level.name}（之后新点的范围；先点画面上的标记选中某个点，就改那个点）`"
+                class="annotation-text-button"
+                :class="{ 'is-active': cutout.activeLevel.value === level.value }"
+                type="button"
+                :aria-pressed="cutout.activeLevel.value === level.value"
+                @click="cutout.setLevel(level.value)"
+              >
+                {{ level.name }}
+              </button>
+            </span>
+          </template>
+          <span class="annotation-separator" aria-hidden="true" />
+          <span class="annotation-group">
+            <template v-if="cutoutMethod !== 'refine'">
+              <button
+                v-tooltip="'只留下选区，其余变透明（Enter）'"
+                class="annotation-text-button is-primary"
+                type="button"
+                :disabled="!cutout.hasSelection.value"
+                @click="applyCutout('keep')"
+              >
+                只留选区
+              </button>
+              <button
+                v-tooltip="'把选区变透明'"
+                class="annotation-text-button"
+                type="button"
+                :disabled="!cutout.hasSelection.value"
+                @click="applyCutout('remove')"
+              >
+                删除选区
+              </button>
+              <button
+                v-tooltip="'清掉所有点和涂抹，重新选（可撤销）'"
+                class="annotation-text-button"
+                type="button"
+                :disabled="!cutout.hasMarks.value"
+                @click="cutout.clearSelection()"
+              >
+                清空选区
+              </button>
+            </template>
+            <button
+              v-tooltip="'去掉抠图与去除背景的结果，回到原图（可撤销）'"
+              class="annotation-text-button"
+              type="button"
+              :disabled="!cutoutTarget?.matte"
+              @click="restoreMatte"
+            >
+              <RotateCcw :size="13" :stroke-width="1.9" />
+              还原
+            </button>
+          </span>
+          <span v-if="cutoutHint" class="annotation-hint tnum">{{ cutoutHint }}</span>
         </template>
         <template v-if="annotationTool === 'adjust' && !adjustSubject">
           <span class="annotation-hint">{{ activeBlank ? '空白页用空白页面板改尺寸' : '点选一张图片' }}</span>
@@ -3221,7 +3465,7 @@ defineExpose({ focusImage })
             'is-panning': isPanning,
             'is-zoomed': zoom > 1,
             'is-annotating': annotationTool !== 'select',
-            'is-painting': isPaintingTool,
+            'is-painting': isPaintingTool || isCutoutBrush,
             'is-drawing': isDrawing,
           }"
           role="region"
@@ -3474,17 +3718,24 @@ defineExpose({ focusImage })
             <span class="stage-panel__hint">也可拖动右下角调整</span>
           </div>
 
-          <span
+          <button
             v-for="marker in cutoutMarkers"
-            :key="marker.index"
+            :key="marker.id"
+            v-tooltip="`${marker.name}；点一下选中（再点取消），再按工具栏的范围按钮改它`"
             class="cutout-marker"
-            :class="marker.positive ? 'cutout-marker--keep' : 'cutout-marker--exclude'"
+            :class="[
+              marker.positive ? 'cutout-marker--keep' : 'cutout-marker--exclude',
+              { 'is-selected': marker.selected },
+            ]"
             :style="marker.style"
-            aria-hidden="true"
+            type="button"
+            :aria-label="marker.name"
+            :aria-pressed="marker.selected"
+            @pointerdown.stop
+            @click.stop="cutout.selectPoint(marker.id)"
           >
-            <Plus v-if="marker.positive" :size="10" :stroke-width="3" />
-            <Minus v-else :size="10" :stroke-width="3" />
-          </span>
+            {{ marker.short }}
+          </button>
 
           <span
             v-if="toolCursorStyle"
@@ -3663,7 +3914,7 @@ defineExpose({ focusImage })
           </button>
         </div>
 
-        <div v-else-if="annotationTool === 'cutout' && cutout.phase.value === 'encoding'" class="stage-busy" role="status">
+        <div v-else-if="annotationTool === 'cutout' && cutoutMethod === 'point' && cutout.phase.value === 'encoding'" class="stage-busy" role="status">
           <Loader2 class="spin" :size="13" :stroke-width="2" />
           <span class="tnum">正在用 {{ segmentModel.label }} 分析画面 {{ cutoutPercent }}，可以先点选</span>
         </div>
@@ -4237,15 +4488,23 @@ defineExpose({ focusImage })
   position: absolute;
   z-index: 4;
   display: grid;
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
   place-items: center;
   border: 2px solid var(--surface);
   border-radius: 50%;
   color: var(--surface);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
   box-shadow: var(--shadow-xs);
-  pointer-events: none;
+  cursor: pointer;
   transform: translate(-50%, -50%);
+}
+
+.cutout-marker.is-selected {
+  box-shadow: 0 0 0 2px var(--text-strong);
 }
 
 .cutout-marker--keep {
@@ -4535,6 +4794,12 @@ defineExpose({ focusImage })
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.9);
   content: '';
   transform: translate(-50%, -50%);
+}
+
+.tool-cursor--cutout {
+  border: 1.5px solid var(--cursor-color);
+  background: color-mix(in srgb, var(--cursor-color) 18%, transparent);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.85);
 }
 
 .tool-cursor--brush {
