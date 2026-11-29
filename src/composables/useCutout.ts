@@ -10,6 +10,7 @@ import {
   cloneCanvas,
   decodeSegment,
   encodeForSegment,
+  autoEdgeBand,
   paintAlphaStroke,
   refineSelectionEdges,
   segmentImageKey,
@@ -87,6 +88,12 @@ export function useCutout(options: {
   choice: Ref<SegmentModelChoice>
   /** 细化发丝时手动指定的主体色 / 背景色；没指定的按附近颜色自动估计 */
   reference: Ref<MattingReference>
+  /** 发丝细化时保护选区内部：内部只许变得更不透明 */
+  protectInterior: Ref<boolean>
+  /** 自动细化毛边：选区一改就对整圈边缘按颜色细化，不用手动标发丝 */
+  autoRefine: Ref<boolean>
+  /** 延伸毛发：细化时顺着毛发走向把伸出细化范围的长毛、绒毛、胡须接出来 */
+  extendHair: Ref<boolean>
   onError: (message: string) => void
 }) {
   const points = ref<CutoutPoint[]>([])
@@ -419,7 +426,9 @@ export function useCutout(options: {
       return
     }
     record()
-    const band = selectionEdgeBand(base, Math.max(1, radius * (space.value?.scale ?? 1)))
+    // 向外给两倍笔刷半径（伸出去的毛在外侧），向内一倍
+    const width = Math.max(1, radius * (space.value?.scale ?? 1))
+    const band = selectionEdgeBand(base, width, width * 2)
     base.width = 0
     const layer = paintHair.value ? cloneCanvas(paintHair.value) : blankLayer()
     layer.getContext('2d')?.drawImage(band, 0, 0)
@@ -428,13 +437,31 @@ export function useCutout(options: {
     version.value += 1
   }
 
+  /** 要不要细化：标了发丝，或开着自动细化毛边且有选区。 */
+  function wantsRefine(): boolean {
+    return paintHair.value !== null || (options.autoRefine.value && hasSelection.value)
+  }
+
+  /** 这次细化的待定区：自动细化毛边的整圈边缘 + 手动标的发丝（选区坐标）。 */
+  function refineLayer(base: HTMLCanvasElement | null): HTMLCanvasElement | null {
+    const auto = options.autoRefine.value && base ? autoEdgeBand(base) : null
+    const hair = paintHair.value
+    if (!auto) {
+      return hair
+    }
+    if (hair) {
+      auto.getContext('2d')?.drawImage(hair, 0, 0)
+    }
+    return auto
+  }
+
   /** 选区改了之后（且没在涂）过一会儿细化发丝；连着改时只算最后一次。 */
   function scheduleRefine(): void {
     if (refineTimer !== null) {
       clearTimeout(refineTimer)
       refineTimer = null
     }
-    if (!paintHair.value || strokeLayer !== null) {
+    if (!wantsRefine() || strokeLayer !== null) {
       return
     }
     refineTimer = setTimeout(() => {
@@ -452,15 +479,29 @@ export function useCutout(options: {
     if (refining?.version === key) {
       return refining.promise
     }
-    const hair = paintHair.value
     const image = options.target.value
     const source = image ? getBaseSource(image) : null
-    if (!hair || !image || image.id !== pointImageId.value || !source || !space.value) {
+    if (!wantsRefine() || !image || image.id !== pointImageId.value || !source || !space.value) {
       return Promise.resolve(null)
     }
-    const base = composeSelection(document.createElement('canvas')) ?? blankLayer()
+    const selection = composeSelection(document.createElement('canvas'))
+    const hair = refineLayer(selection)
+    const base = selection ?? blankLayer()
+    if (!hair) {
+      base.width = 0
+      return Promise.resolve(null)
+    }
     refiningCount.value += 1
-    const promise = refineSelectionEdges(source, image.width, image.height, base, hair, options.reference.value)
+    const promise = refineSelectionEdges(
+      source,
+      image.width,
+      image.height,
+      base,
+      hair,
+      options.reference.value,
+      options.protectInterior.value,
+      options.extendHair.value,
+    )
       .then(({ mask, colors }) => {
         if (version.value !== key) {
           mask.width = 0
@@ -552,13 +593,13 @@ export function useCutout(options: {
     }
     const color = accentRgb()
     const hair = paintHair.value
-    const last = hair ? refined.value : null
-    // 发丝细化好了就显示细化后的选区（原图分辨率，能看到一根根的胡须）
+    const last = hair || options.autoRefine.value ? refined.value : null
+    // 细化好了就显示细化后的选区（原图分辨率，能看到一根根的胡须）
     if (last?.version === current) {
       return { imageId, layers: [{ canvas: last.tint, opacity: 1 }] }
     }
     const layers: Array<{ canvas: HTMLCanvasElement; opacity: number }> = []
-    if (last) {
+    if (last && hair) {
       // 正在改发丝标记：先接着显示上一次的细化结果，免得已经细化好的胡须变回一片
       layers.push({ canvas: last.tint, opacity: 1 })
     } else {
@@ -579,7 +620,7 @@ export function useCutout(options: {
    * 返回原图尺寸的细化结果；否则是选区坐标的画布（调用方会放大到原图）。
    */
   async function selectionCanvas(): Promise<CutoutSelection | null> {
-    if (paintHair.value && hasSelection.value) {
+    if (wantsRefine() && hasSelection.value) {
       if (refineTimer !== null) {
         clearTimeout(refineTimer)
         refineTimer = null
@@ -595,11 +636,11 @@ export function useCutout(options: {
 
   // 选区一改（涂完一笔、点的解码结果到了、撤销、清空）就重新细化发丝。
   watch(version, scheduleRefine)
-  // 换了参考色：标了发丝的按新颜色重算（参考色是设置，不进撤销记录）
+  // 换了参考色或保护内部、自动细化、延伸毛发的开关：标了发丝的重算（这些是设置，不进撤销记录）
   watch(
-    () => options.reference.value,
+    () => [options.reference.value, options.protectInterior.value, options.autoRefine.value, options.extendHair.value],
     () => {
-      if (paintHair.value) {
+      if (paintHair.value || hasSelection.value) {
         version.value += 1
       }
     },

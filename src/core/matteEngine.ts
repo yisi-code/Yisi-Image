@@ -350,9 +350,18 @@ export interface RefinedSelection {
   colors: HTMLCanvasElement | null
 }
 
+/** 「保护内部」的深度：离选区边缘超过约 2 × 长边 / 128（1600 宽的图约 25 px）算内部 */
+const PROTECT_BLUR_DIVISOR = 128
+/** 取色边距（长边的比例）：发丝旁边要能找到确定的毛和确定的背景 */
+const COLOR_MARGIN = 0.15
+/** 延伸毛发时往外最多接多长（长边的比例，1440 × 1920 的图约 380 px），取色边距也放宽到这么多 */
+const HAIR_REACH = 0.2
+
 /**
  * 按颜色细化发丝：base 是选区（任意尺寸，alpha 表示），hair 是用户标出的发丝 / 毛边待定区（同一坐标）。
  * 在原图分辨率下只算待定区附近那一块（四周留出取色用的边距），其余照 base 放大。
+ * protectInterior 为 true 时选区内部（离边缘有一段距离）只许变得更不透明，标记涂进内部也不会把内部去掉。
+ * extendHair 为 true 时顺着毛发走向把伸出待定区的长毛、绒毛、胡须接出来（见 strands.ts 的 extendHair）。
  */
 export async function refineSelectionEdges(
   source: CanvasImageSource,
@@ -361,6 +370,8 @@ export async function refineSelectionEdges(
   base: HTMLCanvasElement,
   hair: HTMLCanvasElement,
   reference: MattingReference = {},
+  protectInterior = false,
+  extendHair = false,
 ): Promise<RefinedSelection> {
   const out = createCanvas(width, height)
   const context = context2d(out)
@@ -372,8 +383,10 @@ export async function refineSelectionEdges(
   }
   const kx = width / hair.width
   const ky = height / hair.height
-  // 取色边距：发丝旁边要能找到确定的毛和确定的背景
-  const margin = Math.max(96, Math.round(Math.max(width, height) * 0.15))
+  const longSide = Math.max(width, height)
+  const hairReach = extendHair ? Math.round(longSide * HAIR_REACH) : 0
+  // 取色边距：发丝旁边要能找到确定的毛和确定的背景；延伸毛发时要容得下伸出去的那一截
+  const margin = Math.max(96, Math.round(longSide * COLOR_MARGIN), hairReach)
   const x0 = Math.max(0, Math.floor(bounds.x0 * kx) - margin)
   const y0 = Math.max(0, Math.floor(bounds.y0 * ky) - margin)
   const x1 = Math.min(width, Math.ceil(bounds.x1 * kx) + margin)
@@ -396,6 +409,29 @@ export async function refineSelectionEdges(
   cropContext.filter = 'none'
   const hairData = cropContext.getImageData(0, 0, cropWidth, cropHeight).data
   const baseData = context.getImageData(x0, y0, cropWidth, cropHeight).data
+  // 颜色分不开时退回的原选区：按放大倍数模糊一下，抹掉低分辨率选区放大后的台阶
+  cropContext.clearRect(0, 0, cropWidth, cropHeight)
+  cropContext.filter = `blur(${Math.max(1, (2 * width) / base.width)}px)`
+  cropContext.drawImage(out, x0, y0, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight)
+  cropContext.filter = 'none'
+  const smoothData = cropContext.getImageData(0, 0, cropWidth, cropHeight).data
+  const fallback = new Uint8ClampedArray(cropWidth * cropHeight)
+  for (let index = 0; index < fallback.length; index += 1) {
+    fallback[index] = smoothData[index * 4 + 3]
+  }
+  let protect: Uint8ClampedArray | null = null
+  if (protectInterior) {
+    // 选区模糊后仍几乎全不透明的地方就是内部（离边缘至少约 2 个模糊半径）
+    cropContext.clearRect(0, 0, cropWidth, cropHeight)
+    cropContext.filter = `blur(${Math.max(1, Math.max(width, height) / PROTECT_BLUR_DIVISOR)}px)`
+    cropContext.drawImage(out, x0, y0, cropWidth, cropHeight, 0, 0, cropWidth, cropHeight)
+    cropContext.filter = 'none'
+    const coreData = cropContext.getImageData(0, 0, cropWidth, cropHeight).data
+    protect = new Uint8ClampedArray(cropWidth * cropHeight)
+    for (let index = 0; index < protect.length; index += 1) {
+      protect[index] = coreData[index * 4 + 3] >= 250 ? 255 : 0
+    }
+  }
   crop.width = 0
   const alpha = new Uint8ClampedArray(cropWidth * cropHeight)
   const unknown = new Uint8ClampedArray(cropWidth * cropHeight)
@@ -412,11 +448,16 @@ export async function refineSelectionEdges(
       unknown,
       // 复制成普通数组：页面传来的可能是响应式代理，Worker 收不了
       reference: {
-        foreground: reference.foreground ? [...reference.foreground] : null,
-        background: reference.background ? [...reference.background] : null,
+        foreground: (reference.foreground ?? []).map((color) => [color[0], color[1], color[2]] as const),
+        background: (reference.background ?? []).map((color) => [color[0], color[1], color[2]] as const),
       },
+      protect,
+      fallback,
+      hairReach,
     },
-    [rgba.buffer, alpha.buffer, unknown.buffer],
+    protect
+      ? [rgba.buffer, alpha.buffer, unknown.buffer, fallback.buffer, protect.buffer]
+      : [rgba.buffer, alpha.buffer, unknown.buffer, fallback.buffer],
   )
   if (!(message.alpha instanceof Uint8ClampedArray) || !(message.colors instanceof Uint8ClampedArray)) {
     throw new Error('细化发丝没有返回结果')
@@ -434,11 +475,8 @@ export async function refineSelectionEdges(
   return { mask: out, colors }
 }
 
-/**
- * 选区边缘一圈（同一坐标的 alpha 画布）：把选区按 radius 模糊，取过渡带。
- * 模糊前四边按边缘像素向外延伸，贴着图片边框的选区不会在边框上生出一圈。
- */
-export function selectionEdgeBand(selection: HTMLCanvasElement, radius: number): HTMLCanvasElement {
+/** 把选区（alpha 画布）按 radius 模糊后取出 alpha；四边按边缘像素向外延伸，贴着图片边框的选区不会在边框上生出一圈。 */
+function blurredAlpha(selection: HTMLCanvasElement, radius: number): Uint8ClampedArray {
   const width = selection.width
   const height = selection.height
   const sigma = Math.max(1, radius / 2)
@@ -462,30 +500,77 @@ export function selectionEdgeBand(selection: HTMLCanvasElement, radius: number):
     alpha[index] = data[index * 4 + 3]
   }
   blurred.width = 0
-  return alphaToCanvas(edgeBand(alpha), width, height)
+  return alpha
 }
 
-/** 在原图坐标 (x, y) 附近 5 × 5 像素取平均色（吸管取参考色）。 */
+/**
+ * 选区边缘一圈（同一坐标的 alpha 画布）：向内约 inner、向外约 outer 像素（这张画布的像素）。
+ * 选区边缘常落在毛发里面，伸出去的毛在外侧，所以向外一般给得比向内宽。
+ */
+export function selectionEdgeBand(selection: HTMLCanvasElement, inner: number, outer: number): HTMLCanvasElement {
+  const outerAlpha = blurredAlpha(selection, Math.max(1, outer))
+  const innerAlpha = blurredAlpha(selection, Math.max(1, inner))
+  return alphaToCanvas(edgeBand(outerAlpha, innerAlpha), selection.width, selection.height)
+}
+
+/** 自动细化毛边的宽度：按选区画布长边的比例，向内约 1.5%、向外约 4%（1600 宽的图约 24 px / 64 px）。 */
+const AUTO_BAND_INNER = 0.015
+const AUTO_BAND_OUTER = 0.04
+
+/** 自动细化毛边用的边缘一圈（不用笔刷粗细，按图的大小定）。 */
+export function autoEdgeBand(selection: HTMLCanvasElement): HTMLCanvasElement {
+  const longSide = Math.max(selection.width, selection.height)
+  return selectionEdgeBand(selection, longSide * AUTO_BAND_INNER, longSide * AUTO_BAND_OUTER)
+}
+
+/** 吸管取色范围的直径上限（原图像素）：再大就按这个取，免得一次读太多像素 */
+const MAX_SAMPLE_DIAMETER = 401
+
+/**
+ * 吸管取参考色：以原图坐标 at 为圆心、radius（原图像素）为半径的圆内平均色。
+ * 半径小于 1 时就是点到的那个像素附近 1 像素。
+ */
 export function sampleColor(
   source: CanvasImageSource,
   width: number,
   height: number,
   at: { x: number; y: number },
+  radius: number,
 ): [number, number, number] {
-  const size = 5
+  const size = Math.max(1, Math.min(MAX_SAMPLE_DIAMETER, Math.round(radius * 2) || 1, width, height))
   const canvas = createCanvas(size, size)
   const { width: sourceWidth, height: sourceHeight } = pixelSizeOf(source, { width, height })
   const kx = sourceWidth / width
   const ky = sourceHeight / height
   const x = Math.min(Math.max(0, at.x - size / 2), width - size)
   const y = Math.min(Math.max(0, at.y - size / 2), height - size)
-  context2d(canvas).drawImage(source, x * kx, y * ky, size * kx, size * ky, 0, 0, size, size)
-  const data = context2d(canvas).getImageData(0, 0, size, size).data
+  const context = context2d(canvas)
+  context.imageSmoothingQuality = 'high'
+  context.drawImage(source, x * kx, y * ky, size * kx, size * ky, 0, 0, size, size)
+  const data = context.getImageData(0, 0, size, size).data
+  canvas.width = 0
+  // 圆心按点到的位置算（贴近图片边缘时取色框被推回图内，圆心不在框中央）
+  const centerX = at.x - x
+  const centerY = at.y - y
+  const limit = (size / 2) * (size / 2)
   const total = [0, 0, 0]
-  for (let index = 0; index < size * size; index += 1) {
-    total[0] += data[index * 4]
-    total[1] += data[index * 4 + 1]
-    total[2] += data[index * 4 + 2]
+  let count = 0
+  for (let row = 0; row < size; row += 1) {
+    for (let column = 0; column < size; column += 1) {
+      const dx = column + 0.5 - centerX
+      const dy = row + 0.5 - centerY
+      const index = (row * size + column) * 4
+      if ((size > 2 && dx * dx + dy * dy > limit) || data[index + 3] === 0) {
+        continue
+      }
+      total[0] += data[index]
+      total[1] += data[index + 1]
+      total[2] += data[index + 2]
+      count += 1
+    }
   }
-  return [Math.round(total[0] / 25), Math.round(total[1] / 25), Math.round(total[2] / 25)]
+  if (count === 0) {
+    return [data[0] ?? 0, data[1] ?? 0, data[2] ?? 0]
+  }
+  return [Math.round(total[0] / count), Math.round(total[1] / count), Math.round(total[2] / count)]
 }
